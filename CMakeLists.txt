@@ -293,3 +293,29 @@ endif()
 
 add_test(NAME when_all_test COMMAND when_all_test)
 set_tests_properties(when_all_test PROPERTIES TIMEOUT 15)
+
+add_library(raftproxy_protocol STATIC
+  src/protocol/resp_value.cc
+)
+target_include_directories(raftproxy_protocol PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_link_libraries(raftproxy_protocol PUBLIC
+  raftproxy_options
+  raftproxy_dependencies
+)
+
+add_executable(resp_value_test tests/unit/resp_value_test.cc)
+target_link_libraries(resp_value_test PRIVATE
+  raftproxy_protocol
+  GTest::gtest_main
+)
+
+if(RAFTPROXY_TSAN_TEST_LAUNCHER)
+  set_property(TARGET resp_value_test PROPERTY CROSSCOMPILING_EMULATOR
+    "${RAFTPROXY_TSAN_TEST_LAUNCHER}"
+  )
+endif()
+
+add_test(NAME resp_value_test COMMAND resp_value_test)
+set_tests_properties(resp_value_test PROPERTIES TIMEOUT 15)

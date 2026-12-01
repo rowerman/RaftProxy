@@ -58,10 +58,10 @@
 
 > **阶段目标**：兼容主流 Redis 客户端与压测工具，做到零拷贝解析与 Pipeline 批量回包。
 
-### [ ] F2.1 `RespValue` 数据模型与 `RespEncoder`
+### [x] F2.1 `RespValue` 数据模型与 `RespEncoder`
 
 - **目标**：定义 RESP 协议树结构并实现高效序列化编码。
-- **文件位置**：`include/raftproxy/protocol/resp_value.h`、`src/protocol/resp_encoder.cc`
+- **文件位置**：`include/raftproxy/protocol/resp_value.h`、`src/protocol/resp_value.cc`
 - **核心数据结构**：`enum class RespType { kSimpleString, kError, kInteger, kBulkString, kArray, kNull };`、`struct RespValue`。
 - **必写函数**：`Encode(const RespValue& val, Buffer* out)`、`MakeSimpleOk()`、`MakeError(std::string_view msg)`。
 - **测试验收**：覆盖所有 RESP 类型（含 Null BulkString `$-1\r\n` 与嵌套数组）的编码输出比对。
