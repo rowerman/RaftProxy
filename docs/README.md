@@ -2,6 +2,7 @@
 
 | 模块 | 负责功能 | 主要调用方 | 主要依赖 |
 | :--- | :--- | :--- | :--- |
+| [common](common/README.md) | 通用状态值类型与跨模块基础工具 | storage_client、route、txn、server | RaftKV Status |
 | [coro](coro/README.md) | C++20 协程、事件循环适配与并发组合 | protocol、route、storage_client、txn、server | RaftKV EventLoop |
 | [protocol](protocol/README.md) | RESP2/RESP3 数据模型、编码与增量解析 | server | coro |
 | [route](route/README.md) | Region 路由缓存与 PD 查询 | server、storage_client、txn | coro、RaftPD proto |

@@ -335,3 +335,18 @@ endif()
 
 add_test(NAME resp_parser_test COMMAND resp_parser_test)
 set_tests_properties(resp_parser_test PROPERTIES TIMEOUT 15)
+
+add_executable(rpc_awaiter_test tests/unit/rpc_awaiter_test.cc)
+target_link_libraries(rpc_awaiter_test PRIVATE
+  raftproxy_coro
+  GTest::gtest_main
+)
+
+if(RAFTPROXY_TSAN_TEST_LAUNCHER)
+  set_property(TARGET rpc_awaiter_test PROPERTY CROSSCOMPILING_EMULATOR
+    "${RAFTPROXY_TSAN_TEST_LAUNCHER}"
+  )
+endif()
+
+add_test(NAME rpc_awaiter_test COMMAND rpc_awaiter_test)
+set_tests_properties(rpc_awaiter_test PROPERTIES TIMEOUT 20)

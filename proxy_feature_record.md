@@ -82,11 +82,12 @@
 
 > **阶段目标**：打通与 `RaftPD` 和 `RaftKV` 的异步协程 RPC 通信，实现路由自愈与流量治理。
 
-### [ ] F3.1 `RpcAwaiter` 协程化 RPC 调用封装
+### [x] F3.1 `RpcAwaiter` 协程化 RPC 调用封装
 
 - **目标**：将 `RpcClient::Call(...)` 包装为可直接 `co_await` 的协程接口。
-- **文件位置**：`include/raftproxy/storage_client/rpc_awaiter.h`
+- **文件位置**：`include/raftproxy/storage_client/rpc_awaiter.h`、`include/raftproxy/common/status_or.h`
 - **必写函数**：`CoCall<RespMsg>(RpcClient* client, uint32_t method_id, const ReqMsg& req, uint64_t timeout_ms)`。
+- **返回接口**：`Task<StatusOr<RespMsg>>`；RPC 错误通过 `raftkv::Status` 返回。
 - **测试验收**：用协程并发向测试 `RpcServer` 发起 1,000 次异步调用（含超时用例），验证唤醒与错误处理正确。
 
 ### [ ] F3.2 `PdClient` 与 `TsoClient`（TSO 批申请）

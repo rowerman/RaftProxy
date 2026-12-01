@@ -4,5 +4,5 @@
 - 被哪些模块调用：route、txn、server。
 - 调用了哪些模块：coro、route、RaftKV `rpc_client` 与 `rpc_kv.proto`。
 - 修改时注意：RPC 响应只在回调期间有效；重试必须区分可重试错误和非幂等写请求，并保持请求 ID 与协程句柄映射不泄漏。
-- 当前状态：Phase 0 仅有目录占位。
+- 当前状态：F3.1 已实现 `RpcAwaiter<RespMsg>` 与 `CoCall<RespMsg>`；后续连接池、熔断和重试尚未实现。
 
