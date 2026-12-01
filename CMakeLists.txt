@@ -253,3 +253,29 @@ endif()
 
 add_test(NAME task_test COMMAND task_test)
 
+add_library(raftproxy_coro STATIC
+  src/coro/executor.cc
+)
+target_include_directories(raftproxy_coro PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_link_libraries(raftproxy_coro PUBLIC
+  raftproxy_options
+  raftproxy_dependencies
+)
+
+add_executable(executor_test tests/unit/executor_test.cc)
+target_link_libraries(executor_test PRIVATE
+  raftproxy_coro
+  GTest::gtest_main
+)
+
+if(RAFTPROXY_TSAN_TEST_LAUNCHER)
+  set_property(TARGET executor_test PROPERTY CROSSCOMPILING_EMULATOR
+    "${RAFTPROXY_TSAN_TEST_LAUNCHER}"
+  )
+endif()
+
+add_test(NAME executor_test COMMAND executor_test)
+set_tests_properties(executor_test PROPERTIES TIMEOUT 15)
+

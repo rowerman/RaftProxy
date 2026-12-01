@@ -33,7 +33,7 @@
 - **必写函数**：`get_return_object()`、`initial_suspend()`（惰性挂起）、`final_suspend()`、`return_value` / `return_void`、`unhandled_exception()`。
 - **测试验收**：编写 100,000 层递归协程调用测试，在 ASan 下验证不爆栈且零内存泄漏。
 
-### [ ] F1.2 `EventLoopExecutor` 与 `AsyncEvent` 协程适配器
+### [x] F1.2 `EventLoopExecutor` 与 `AsyncEvent` 协程适配器
 
 - **目标**：将底层 `epoll` `EventLoop` 回调与定时器接入 C++20 协程，支持 `co_await AsyncSleep(loop, ms)` 与跨线程安全 `resume`。
 - **文件位置**：`include/raftproxy/coro/executor.h`、`src/coro/executor.cc`
