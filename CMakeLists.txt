@@ -238,3 +238,18 @@ endif()
 
 add_test(NAME proxy_smoke_test COMMAND proxy_smoke_test)
 
+add_executable(task_test tests/unit/task_test.cc)
+target_link_libraries(task_test PRIVATE
+  raftproxy_options
+  raftproxy_dependencies
+  GTest::gtest_main
+)
+
+if(RAFTPROXY_TSAN_TEST_LAUNCHER)
+  set_property(TARGET task_test PROPERTY CROSSCOMPILING_EMULATOR
+    "${RAFTPROXY_TSAN_TEST_LAUNCHER}"
+  )
+endif()
+
+add_test(NAME task_test COMMAND task_test)
+

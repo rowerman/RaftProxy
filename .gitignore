@@ -1,6 +1,8 @@
-/build*/
+**/__pycache__/
+**/AiRecord/
+/build/
+/build-*/
 /compile_commands.json
-/.cache/
-/.idea/
-/.vscode/
-
+/CMakeUserPresets.json
+**/HandOperation/
+**/Knowledge/

@@ -23,7 +23,7 @@
 
 > **阶段目标**：不依赖业务协议，先写出稳定、无内存泄漏、支持并发扇出的 `Task<T>` 协程原语。
 
-### [ ] F1.1 `Task<T>` 与对称转移（Symmetric Transfer）
+### [x] F1.1 `Task<T>` 与对称转移（Symmetric Transfer）
 
 - **目标**：实现通用的 C++20 无栈协程返回类型 `Task<T>` 与 `Task<void>`，支持异常捕获与深层 `co_await` 零栈溢出。
 - **文件位置**：`include/raftproxy/coro/task.h`
