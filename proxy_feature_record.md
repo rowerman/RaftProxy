@@ -178,7 +178,7 @@
 
 ## Phase 6：Proxy 服务端组装、治理与全系统压测
 
-### [ ] F6.1 `ProxyServer`、会话管理与令牌桶限流
+### [x] F6.1 `ProxyServer`、会话管理与令牌桶限流
 
 - **目标**：组装 TCP 接入层、客户端协程会话（支持 `MULTI/EXEC` 事务状态绑定）、`RateLimiter` 与优雅停机（`std::jthread` / `stop_token`）。
 - **文件位置**：`include/raftproxy/server/proxy_server.h`、`src/server/proxy_server.cc`、`src/server/main.cc`

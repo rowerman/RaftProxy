@@ -581,6 +581,9 @@ endif()
 add_library(raftproxy_server STATIC
   src/server/command_dispatcher.cc
   src/server/scatter_gather.cc
+  src/server/rate_limiter.cc
+  src/server/client_session.cc
+  src/server/proxy_server.cc
 )
 target_include_directories(raftproxy_server PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -589,6 +592,7 @@ target_link_libraries(raftproxy_server PUBLIC
   raftproxy_options
   raftproxy_protocol
   raftproxy_storage_client
+  raftproxy_txn
 )
 
 add_executable(command_dispatcher_test
@@ -638,3 +642,61 @@ if(ENABLE_TSAN)
       "TSAN_OPTIONS=suppressions=${RAFTPROXY_TSAN_SUPPRESSIONS}"
   )
 endif()
+
+add_executable(rate_limiter_test
+  tests/unit/rate_limiter_test.cc
+)
+target_link_libraries(rate_limiter_test PRIVATE
+  raftproxy_server
+  GTest::gtest_main
+)
+
+if(RAFTPROXY_TSAN_TEST_LAUNCHER)
+  set_property(TARGET rate_limiter_test PROPERTY
+    CROSSCOMPILING_EMULATOR "${RAFTPROXY_TSAN_TEST_LAUNCHER}"
+  )
+endif()
+
+add_test(NAME rate_limiter_test COMMAND rate_limiter_test)
+set_tests_properties(rate_limiter_test PROPERTIES TIMEOUT 15)
+
+add_executable(client_session_test
+  tests/unit/client_session_test.cc
+)
+target_link_libraries(client_session_test PRIVATE
+  raftproxy_server
+  GTest::gtest_main
+)
+
+if(RAFTPROXY_TSAN_TEST_LAUNCHER)
+  set_property(TARGET client_session_test PROPERTY
+    CROSSCOMPILING_EMULATOR "${RAFTPROXY_TSAN_TEST_LAUNCHER}"
+  )
+endif()
+
+add_test(NAME client_session_test COMMAND client_session_test)
+set_tests_properties(client_session_test PROPERTIES TIMEOUT 30)
+
+add_executable(proxy_server_test
+  tests/unit/proxy_server_test.cc
+)
+target_link_libraries(proxy_server_test PRIVATE
+  raftproxy_server
+  GTest::gtest_main
+)
+
+if(RAFTPROXY_TSAN_TEST_LAUNCHER)
+  set_property(TARGET proxy_server_test PROPERTY
+    CROSSCOMPILING_EMULATOR "${RAFTPROXY_TSAN_TEST_LAUNCHER}"
+  )
+endif()
+
+add_test(NAME proxy_server_test COMMAND proxy_server_test)
+set_tests_properties(proxy_server_test PROPERTIES TIMEOUT 30)
+
+add_executable(raftproxy
+  src/server/main.cc
+)
+target_link_libraries(raftproxy PRIVATE
+  raftproxy_server
+)

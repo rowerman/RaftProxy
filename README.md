@@ -1,7 +1,7 @@
 # RaftProxy
 
 RaftProxy 是面向 RaftKV 与 RaftPD 的 C++20 接入网关与事务协调器。当前已完成
-Phase 1 至 Phase 5，下一项为 Phase 6 / F6.1 服务端组装与会话管理。业务模块按
+Phase 1 至 Phase 6 / F6.1，下一项为 F6.2 全三件套集成测试与压测。业务模块按
 `proxy_feature_record.md` 的 Feature 顺序推进。
 
 ## 构建
@@ -12,6 +12,12 @@ Phase 1 至 Phase 5，下一项为 Phase 6 / F6.1 服务端组装与会话管理
 cmake -S . -B build -G Ninja
 cmake --build build
 ctest --test-dir build --output-on-failure
+```
+
+启动 Proxy：
+
+```bash
+./build/raftproxy --pd=127.0.0.1:2379 --port=6379
 ```
 
 Sanitizer 构建：
