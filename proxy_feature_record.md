@@ -131,7 +131,7 @@
 - **文件位置**：`include/raftproxy/server/command_dispatcher.h`、`src/server/command_dispatcher.cc`
 - **测试验收**：对接 3 分片 Mock `RaftKV`，验证 `SET/GET/DEL` 路由到正确分片并返回标准 RESP 响应。
 
-### [ ] F4.2 多 Key 并发扇出与归并（`MGET / MSET / SCAN`）
+### [x] F4.2 多 Key 并发扇出与归并（`MGET / MSET / SCAN`）
 
 - **目标**：按 `RegionCache` 对多 Key 分桶，通过 `WhenAll` 并发请求各分片，并按请求顺序/字典序归并结果。
 - **文件位置**：`include/raftproxy/server/scatter_gather.h`、`src/server/scatter_gather.cc`

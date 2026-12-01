@@ -1,11 +1,15 @@
 #include "raftproxy/server/command_dispatcher.h"
 
+#include <charconv>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
+#include <vector>
 
 #include "raftproxy/common/status_or.h"
 #include "raftproxy/storage_client/kv_backend_client.h"
@@ -80,7 +84,7 @@ RespValue WrongArity(std::string_view command_name) {
 }  // namespace
 
 CommandDispatcher::CommandDispatcher(KvBackendClient* backend)
-    : backend_(backend) {
+    : backend_(backend), scatter_gather_(backend) {
   if (backend_ == nullptr) {
     throw std::invalid_argument("CommandDispatcher 的后端不能为空");
   }
@@ -160,6 +164,54 @@ Task<RespValue> CommandDispatcher::Execute(
         co_return MakeInteger(0);
       }
       co_return BackendError(response);
+    }
+
+    if (command_name == "MGET") {
+      if (command.elements.size() < 2) {
+        co_return WrongArity(command_name);
+      }
+      std::vector<std::string_view> keys;
+      keys.reserve(command.elements.size() - 1);
+      for (std::size_t index = 1;
+           index < command.elements.size(); ++index) {
+        keys.push_back(command.elements[index].text);
+      }
+      co_return co_await scatter_gather_.ExecuteMGet(keys);
+    }
+
+    if (command_name == "MSET") {
+      if (command.elements.size() < 3 ||
+          command.elements.size() % 2 == 0) {
+        co_return WrongArity(command_name);
+      }
+      std::vector<KvKeyValue> entries;
+      entries.reserve((command.elements.size() - 1) / 2);
+      for (std::size_t index = 1;
+           index < command.elements.size(); index += 2) {
+        entries.push_back(KvKeyValue{
+            command.elements[index].text,
+            command.elements[index + 1].text});
+      }
+      co_return co_await scatter_gather_.ExecuteMSet(entries);
+    }
+
+    if (command_name == "SCAN") {
+      if (command.elements.size() != 4) {
+        co_return WrongArity(command_name);
+      }
+      std::size_t parsed_limit = 0;
+      const std::string_view limit_text = command.elements[3].text;
+      const auto [end, error] = std::from_chars(
+          limit_text.data(), limit_text.data() + limit_text.size(),
+          parsed_limit);
+      if (error != std::errc{} ||
+          end != limit_text.data() + limit_text.size() ||
+          parsed_limit == 0) {
+        co_return MakeRedisError("SCAN limit 无效");
+      }
+      co_return co_await scatter_gather_.ExecuteScan(
+          command.elements[1].text, command.elements[2].text,
+          parsed_limit);
     }
 
     co_return MakeRedisError(

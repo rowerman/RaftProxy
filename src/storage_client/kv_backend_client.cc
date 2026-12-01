@@ -100,6 +100,8 @@ KvResponse ToKvResponse(const Response& response) {
 
 raftkv::Status BusinessFailure(const KvResponse& response) {
   switch (response.status) {
+    case KvResponseStatus::kNotFound:
+      return raftkv::Status::NotFound(response.message);
     case KvResponseStatus::kNotLeader:
       return raftkv::Status::NotLeader(response.message);
     case KvResponseStatus::kTimeout:
@@ -109,10 +111,24 @@ raftkv::Status BusinessFailure(const KvResponse& response) {
     case KvResponseStatus::kInternal:
       return raftkv::Status::IOError(response.message);
     case KvResponseStatus::kOk:
-    case KvResponseStatus::kNotFound:
       break;
   }
   return raftkv::Status::Corruption("RaftKV 返回了无效业务状态");
+}
+
+std::optional<std::string> NextKeyAfter(std::string_view key) {
+  std::string next(key);
+  for (std::size_t index = next.size(); index > 0; --index) {
+    const unsigned char byte =
+        static_cast<unsigned char>(next[index - 1]);
+    if (byte == 0xff) {
+      continue;
+    }
+    next[index - 1] = static_cast<char>(byte + 1);
+    next.resize(index);
+    return next;
+  }
+  return std::nullopt;
 }
 
 void ValidateOptions(const KvBackendClientOptions& options) {
@@ -253,7 +269,10 @@ class KvBackendClient::Impl {
         case KvResponseStatus::kNotLeader: {
           store->breaker.RecordSuccess();
           if (last_attempt) {
-            co_return BusinessFailure(response);
+            KvResponse failure;
+            failure.status = response.status;
+            failure.message = response.message;
+            co_return BusinessFailure(failure);
           }
 
           if (!response.leader_hint.empty() &&
@@ -289,6 +308,186 @@ class KvBackendClient::Impl {
     }
 
     co_return raftkv::Status::Timeout("RaftKV 重试次数已耗尽");
+  }
+
+  Task<StatusOr<KvScanResult>> ExecuteScan(
+      std::string_view start_key,
+      std::string_view end_key,
+      std::size_t limit) {
+    if (limit == 0 || limit > kMaxKvScanLimit) {
+      co_return raftkv::Status::InvalidArgument(
+          "RaftKV Scan limit 必须在 1 到 10000 之间");
+    }
+    if (!end_key.empty() && start_key >= end_key) {
+      co_return raftkv::Status::InvalidArgument(
+          "RaftKV Scan 范围为空或反向");
+    }
+
+    const std::string scan_start(start_key);
+    const std::string scan_end(end_key);
+    StatusOr<CachedRegion> located =
+        co_await region_cache_->LocateKey(scan_start);
+    if (!located.ok()) {
+      co_return located.status();
+    }
+    CachedRegion route = std::move(located).value();
+    std::string leader_override;
+    uint64_t backoff_ms = options_.initial_backoff_ms;
+
+    for (uint32_t attempt = 0;
+         attempt < options_.max_attempts;
+         ++attempt) {
+      const bool last_attempt =
+          attempt + 1 == options_.max_attempts;
+      const std::string& address =
+          leader_override.empty()
+              ? route.leader_address
+              : leader_override;
+
+      StatusOr<StoreChannel*> store_result =
+          FindOrCreateStore(address);
+      if (!store_result.ok()) {
+        co_return store_result.status();
+      }
+      StoreChannel* store = store_result.value();
+      if (!store->breaker.AllowRequest()) {
+        co_return raftkv::Status::Timeout(
+            "RaftKV Store 熔断中: " + address);
+      }
+
+      std::string effective_end;
+      if (route.end_key.empty()) {
+        effective_end = scan_end;
+      } else if (scan_end.empty() || route.end_key < scan_end) {
+        effective_end = route.end_key;
+      } else {
+        effective_end = scan_end;
+      }
+
+      StatusOr<KvScanResult> response_result = co_await CallScanStore(
+          store->client.get(), scan_start, effective_end, limit);
+      if (!response_result.ok()) {
+        raftkv::Status status = response_result.status();
+        if (status.code() == raftkv::Code::kTimeout ||
+            status.code() == raftkv::Code::kIOError) {
+          store->breaker.RecordFailure();
+        }
+        if (last_attempt) {
+          co_return status;
+        }
+
+        switch (status.code()) {
+          case raftkv::Code::kNotLeader: {
+            StatusOr<CachedRegion> refreshed = co_await RefreshRoute(
+                route.region_id, scan_start);
+            if (!refreshed.ok()) {
+              co_return refreshed.status();
+            }
+            route = std::move(refreshed).value();
+            leader_override.clear();
+            break;
+          }
+          case raftkv::Code::kTimeout:
+          case raftkv::Code::kIOError:
+            break;
+          case raftkv::Code::kOk:
+          case raftkv::Code::kNotFound:
+          case raftkv::Code::kCorruption:
+          case raftkv::Code::kInvalidArgument:
+            co_return status;
+        }
+
+        co_await AsyncSleep(loop_, backoff_ms);
+        backoff_ms = NextBackoff(backoff_ms);
+        continue;
+      }
+
+      KvScanResult response = std::move(response_result).value();
+      switch (response.status) {
+        case KvResponseStatus::kOk: {
+          store->breaker.RecordSuccess();
+          bool has_previous = false;
+          std::string_view previous;
+          for (const KvEntry& entry : response.entries) {
+            if (entry.key < scan_start ||
+                (has_previous && entry.key <= previous) ||
+                (!effective_end.empty() &&
+                 entry.key >= effective_end)) {
+              co_return raftkv::Status::Corruption(
+                  "RaftKV Scan 返回了无效 Key 顺序");
+            }
+            previous = entry.key;
+            has_previous = true;
+          }
+
+          if (response.has_more) {
+            if (response.entries.empty()) {
+              co_return raftkv::Status::Corruption(
+                  "RaftKV Scan has_more 缺少条目");
+            }
+            response.next_key =
+                NextKeyAfter(response.entries.back().key);
+          } else if (!effective_end.empty()) {
+            response.next_key = effective_end;
+          }
+
+          if (response.next_key.has_value() &&
+              !scan_end.empty() && *response.next_key >= scan_end) {
+            response.next_key.reset();
+          }
+          co_return response;
+        }
+
+        case KvResponseStatus::kNotLeader: {
+          store->breaker.RecordSuccess();
+          if (last_attempt) {
+            KvResponse failure;
+            failure.status = response.status;
+            failure.message = response.message;
+            co_return BusinessFailure(failure);
+          }
+
+          if (!response.leader_hint.empty() &&
+              ParseEndpoint(response.leader_hint).has_value()) {
+            leader_override = response.leader_hint;
+          } else {
+            StatusOr<CachedRegion> refreshed = co_await RefreshRoute(
+                route.region_id, scan_start);
+            if (!refreshed.ok()) {
+              co_return refreshed.status();
+            }
+            route = std::move(refreshed).value();
+            leader_override.clear();
+          }
+          break;
+        }
+
+        case KvResponseStatus::kTimeout:
+          store->breaker.RecordFailure();
+          if (last_attempt) {
+            KvResponse failure;
+            failure.status = response.status;
+            failure.message = response.message;
+            co_return BusinessFailure(failure);
+          }
+          break;
+
+        case KvResponseStatus::kNotFound:
+        case KvResponseStatus::kInvalidArgument:
+        case KvResponseStatus::kInternal: {
+          store->breaker.RecordSuccess();
+          KvResponse failure;
+          failure.status = response.status;
+          failure.message = response.message;
+          co_return BusinessFailure(failure);
+        }
+      }
+
+      co_await AsyncSleep(loop_, backoff_ms);
+      backoff_ms = NextBackoff(backoff_ms);
+    }
+
+    co_return raftkv::Status::Timeout("RaftKV Scan 重试次数已耗尽");
   }
 
  private:
@@ -433,6 +632,43 @@ class KvBackendClient::Impl {
     co_return ToKvResponse(response.value());
   }
 
+  Task<StatusOr<KvScanResult>> CallScanStore(
+      raftkv::RpcClient* client,
+      std::string_view start_key,
+      std::string_view end_key,
+      std::size_t limit) {
+    if (!co_await WaitUntilConnected(client)) {
+      co_return raftkv::Status::Timeout(
+          "RaftKV Store 连接超时");
+    }
+
+    raftkv::proto::KvScanRequest request;
+    request.set_start_key(start_key.data(), start_key.size());
+    request.set_end_key(end_key.data(), end_key.size());
+    request.set_limit(static_cast<uint32_t>(limit));
+    StatusOr<raftkv::proto::KvScanResponse> response =
+        co_await CoCall<raftkv::proto::KvScanResponse>(
+            client, raftkv::kKvScanRpcMethod, request,
+            options_.rpc_timeout_ms);
+    if (!response.ok()) {
+      co_return response.status();
+    }
+
+    KvScanResult result;
+    result.status = ToKvResponseStatus(response.value().status());
+    result.has_more = response.value().has_more();
+    result.message = response.value().message();
+    result.leader_hint = response.value().leader_hint();
+    result.entries.reserve(
+        static_cast<std::size_t>(response.value().entries_size()));
+    for (const raftkv::proto::KvEntry& entry :
+         response.value().entries()) {
+      result.entries.push_back(
+          KvEntry{entry.key(), entry.value()});
+    }
+    co_return result;
+  }
+
   raftkv::EventLoop* loop_;
   RegionCache* region_cache_;
   KvBackendClientOptions options_;
@@ -458,6 +694,13 @@ Task<StatusOr<KvResponse>> KvBackendClient::ExecuteOnKey(
     bool linearizable) {
   co_return co_await impl_->ExecuteOnKey(
       key, operation, value, linearizable);
+}
+
+Task<StatusOr<KvScanResult>> KvBackendClient::ExecuteScan(
+    std::string_view start_key,
+    std::string_view end_key,
+    std::size_t limit) {
+  co_return co_await impl_->ExecuteScan(start_key, end_key, limit);
 }
 
 }  // namespace raftproxy

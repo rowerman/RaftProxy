@@ -1,10 +1,13 @@
 #ifndef RAFTPROXY_STORAGE_CLIENT_KV_BACKEND_CLIENT_H_
 #define RAFTPROXY_STORAGE_CLIENT_KV_BACKEND_CLIENT_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "raftproxy/common/status_or.h"
 #include "raftproxy/coro/task.h"
@@ -17,6 +20,9 @@ class EventLoop;
 namespace raftproxy {
 
 class RegionCache;
+
+// RaftKV 单次 Scan RPC 的最大条数。
+inline constexpr std::size_t kMaxKvScanLimit = 10000;
 
 // 单 Key 后端操作。
 enum class KvOperation {
@@ -43,6 +49,22 @@ struct KvResponse {
   std::string leader_hint;
 };
 
+// Scan 返回的键值对。
+struct KvEntry {
+  std::string key;
+  std::string value;
+};
+
+// 当前 Region 的 Scan 结果；next_key 为空表示已到末尾。
+struct KvScanResult {
+  KvResponseStatus status = KvResponseStatus::kOk;
+  std::vector<KvEntry> entries;
+  bool has_more = false;
+  std::optional<std::string> next_key;
+  std::string message;
+  std::string leader_hint;
+};
+
 // 后端连接池、熔断和重试配置。
 struct KvBackendClientOptions {
   uint64_t rpc_timeout_ms = 2000;
@@ -52,7 +74,7 @@ struct KvBackendClientOptions {
   CircuitBreakerOptions circuit_breaker;
 };
 
-// RaftKV 单 Key 客户端；实例方法必须在 RegionCache 所属 EventLoop 线程调用。
+// RaftKV 单 Key 与 Scan 客户端；实例方法必须在 EventLoop 线程调用。
 class KvBackendClient {
  public:
   KvBackendClient(raftkv::EventLoop* loop,
@@ -63,12 +85,18 @@ class KvBackendClient {
   KvBackendClient(const KvBackendClient&) = delete;
   KvBackendClient& operator=(const KvBackendClient&) = delete;
 
-  // 按 Key 路由执行 GET、PUT 或 DELETE，并透明处理 NotLeader 与退避重试。
+  // 按 Key 路由执行 GET、PUT 或 DELETE。
   Task<StatusOr<KvResponse>> ExecuteOnKey(
       std::string_view key,
       KvOperation operation,
       std::string_view value = {},
       bool linearizable = true);
+
+  // 扫描 start_key 所在 Region，返回下一页起点。
+  Task<StatusOr<KvScanResult>> ExecuteScan(
+      std::string_view start_key,
+      std::string_view end_key,
+      std::size_t limit);
 
  private:
   class Impl;

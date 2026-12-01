@@ -3,21 +3,23 @@
 
 #include "raftproxy/coro/task.h"
 #include "raftproxy/protocol/resp_value.h"
+#include "raftproxy/server/scatter_gather.h"
 
 namespace raftproxy {
 
 class KvBackendClient;
 
-// 将单 Key RESP 命令分发到 RaftKV 后端。
+// 将 RESP 命令分发到 RaftKV 后端。
 class CommandDispatcher {
  public:
   explicit CommandDispatcher(KvBackendClient* backend);
 
-  // 执行 GET、SET 或 DEL 并返回标准 RESP 响应。
+  // 执行单 Key 或多 Key 命令并返回标准 RESP 响应。
   Task<RespValue> Execute(const RespValue& command);
 
  private:
   KvBackendClient* backend_;
+  ScatterGather scatter_gather_;
 };
 
 }  // namespace raftproxy

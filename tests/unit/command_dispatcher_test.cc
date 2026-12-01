@@ -128,7 +128,7 @@ raftkv::Status RegisterStoreHandlers(
     return status;
   }
 
-  return server->RegisterMethod(
+  status = server->RegisterMethod(
       raftkv::kKvDeleteRpcMethod,
       [state](const raftkv::RpcFrame& frame,
               raftkv::RpcReplyCallback done) {
@@ -144,6 +144,43 @@ raftkv::Status RegisterStoreHandlers(
         state->values.erase(request.key());
         raftkv::proto::KvDeleteResponse response;
         response.set_status(raftkv::proto::STATUS_CODE_OK);
+        done(raftkv::Status::OK(), &response);
+      });
+  if (!status.ok()) {
+    return status;
+  }
+
+  return server->RegisterMethod(
+      raftkv::kKvScanRpcMethod,
+      [state](const raftkv::RpcFrame& frame,
+              raftkv::RpcReplyCallback done) {
+        raftkv::proto::KvScanRequest request;
+        if (!request.ParseFromString(frame.payload)) {
+          done(raftkv::Status::InvalidArgument(
+                   "invalid scan request"),
+               nullptr);
+          return;
+        }
+
+        raftkv::proto::KvScanResponse response;
+        response.set_status(raftkv::proto::STATUS_CODE_OK);
+        auto iterator = state->values.lower_bound(request.start_key());
+        std::size_t added = 0;
+        while (iterator != state->values.end()) {
+          if (!request.end_key().empty() &&
+              iterator->first >= request.end_key()) {
+            break;
+          }
+          if (added == request.limit()) {
+            response.set_has_more(true);
+            break;
+          }
+          raftkv::proto::KvEntry* entry = response.add_entries();
+          entry->set_key(iterator->first);
+          entry->set_value(iterator->second);
+          ++added;
+          ++iterator;
+        }
         done(raftkv::Status::OK(), &response);
       });
 }
@@ -504,6 +541,48 @@ TEST(CommandDispatcherTest, ConvertsBackendErrorToSingleLineRespError) {
   ASSERT_FALSE(summary.exception);
   ASSERT_EQ(summary.responses.size(), 1U);
   EXPECT_EQ(summary.responses[0], "-ERR backend  failure\r\n");
+}
+
+TEST(CommandDispatcherTest, DispatchesMGetMSetAndScan) {
+  raftkv::EventLoop loop;
+  ThreeShardCluster cluster(&loop);
+  ASSERT_TRUE(cluster.Start());
+
+  PdClient pd_client(
+      &loop, MakePdOptions(Endpoint(cluster.pd_port())));
+  RegionCache cache(&loop, &pd_client);
+  KvBackendClient backend(&loop, &cache, MakeBackendOptions());
+  CommandDispatcher dispatcher(&backend);
+
+  std::vector<RespValue> commands;
+  commands.push_back(Command(
+      {"MSET", "alpha", "v0", "middle", "v1", "zulu", "v2"}));
+  commands.push_back(Command(
+      {"MGET", "alpha", "missing", "middle", "zulu"}));
+  commands.push_back(Command({"SCAN", "", "", "2"}));
+  CommandBatchSummary summary;
+  bool timed_out = false;
+  StartDriver(
+      &loop, RunCommands(&loop, &dispatcher, std::move(commands),
+                         &summary),
+      &timed_out);
+
+  ASSERT_FALSE(timed_out);
+  ASSERT_FALSE(summary.exception);
+  ASSERT_EQ(summary.responses.size(), 3U);
+  EXPECT_EQ(summary.responses[0], "+OK\r\n");
+  EXPECT_EQ(
+      summary.responses[1],
+      "*4\r\n"
+      "$2\r\nv0\r\n"
+      "$-1\r\n"
+      "$2\r\nv1\r\n"
+      "$2\r\nv2\r\n");
+  EXPECT_EQ(
+      summary.responses[2],
+      "*2\r\n"
+      "$5\r\nalpha\r\n"
+      "$6\r\nmiddle\r\n");
 }
 
 TEST(CommandDispatcherTest, RejectsNullBackend) {
