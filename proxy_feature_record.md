@@ -99,7 +99,7 @@
   - `Task<StatusOr<uint64_t>> GetTimestamp()`。
 - **测试验收**：模拟 PD 主节点切换，验证 `PdClient` 自动重连新 PD Leader 并成功返回路由与 TSO。
 
-### [ ] F3.3 `RegionCache` 路由缓存与 `Singleflight` 请求合并
+### [x] F3.3 `RegionCache` 路由缓存与 `Singleflight` 请求合并
 
 - **目标**：本地缓存区间路由表，并在路由失效时合并并发刷新请求，避免打垮 `RaftPD`。
 - **文件位置**：`include/raftproxy/route/region_cache.h`、`src/route/region_cache.cc`
@@ -108,7 +108,7 @@
   - `inflight_refreshes_` 映射表保存等待同一区间刷新的协程列表。
 - **必写函数**：
   - `Task<StatusOr<CachedRegion>> LocateKey(std::string_view key)`；
-  - `InvalidateAndRefresh(uint64_t region_id, std::string_view key_hint)`。
+  - `Task<StatusOr<CachedRegion>> InvalidateAndRefresh(uint64_t region_id, std::string_view key_hint)`。
 - **测试验收**：100 个协程同时查询同一未知 Key，验证底层只向 Mock PD 发送了 **1 次** `GetRegion` RPC。
 
 ### [ ] F3.4 `KvBackendClient` 连接池、熔断器与退避重试

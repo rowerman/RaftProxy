@@ -375,3 +375,28 @@ endif()
 
 add_test(NAME pd_client_test COMMAND pd_client_test)
 set_tests_properties(pd_client_test PROPERTIES TIMEOUT 20)
+
+add_library(raftproxy_region_cache STATIC
+  src/route/region_cache.cc
+)
+target_include_directories(raftproxy_region_cache PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_link_libraries(raftproxy_region_cache PUBLIC
+  raftproxy_route
+)
+
+add_executable(region_cache_test tests/unit/region_cache_test.cc)
+target_link_libraries(region_cache_test PRIVATE
+  raftproxy_region_cache
+  GTest::gtest_main
+)
+
+if(RAFTPROXY_TSAN_TEST_LAUNCHER)
+  set_property(TARGET region_cache_test PROPERTY CROSSCOMPILING_EMULATOR
+    "${RAFTPROXY_TSAN_TEST_LAUNCHER}"
+  )
+endif()
+
+add_test(NAME region_cache_test COMMAND region_cache_test)
+set_tests_properties(region_cache_test PROPERTIES TIMEOUT 20)
