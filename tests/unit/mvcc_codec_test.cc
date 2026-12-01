@@ -10,6 +10,14 @@
 namespace raftproxy {
 namespace {
 
+void AppendUint64BigEndian(
+    std::uint64_t value, std::string* output) {
+  for (int shift = 56; shift >= 0; shift -= 8) {
+    output->push_back(
+        static_cast<char>((value >> shift) & 0xffU));
+  }
+}
+
 TEST(MvccCodecTest, EncodesAndDecodesLockDataAndWriteKeys) {
   const StatusOr<std::string> lock_key =
       EncodeLockKey("account:alice");
@@ -107,6 +115,7 @@ TEST(MvccCodecTest, EncodesAndDecodesLockValue) {
   input.primary_key = "L_account:alice";
   input.start_ts = 101;
   input.ttl_ms = 3000;
+  input.expire_at_ms = 3101;
 
   const StatusOr<std::string> encoded =
       EncodeLockValue(input);
@@ -117,6 +126,37 @@ TEST(MvccCodecTest, EncodesAndDecodesLockValue) {
   EXPECT_EQ(decoded.value().primary_key, input.primary_key);
   EXPECT_EQ(decoded.value().start_ts, input.start_ts);
   EXPECT_EQ(decoded.value().ttl_ms, input.ttl_ms);
+  EXPECT_EQ(decoded.value().expire_at_ms, input.expire_at_ms);
+}
+
+TEST(MvccCodecTest, DecodesLegacyLockWithoutExpiry) {
+  std::string legacy;
+  legacy.push_back(static_cast<char>(1));
+  AppendUint64BigEndian(101, &legacy);
+  AppendUint64BigEndian(3000, &legacy);
+  legacy.append("primary");
+
+  const StatusOr<MvccLockRecord> decoded =
+      DecodeLockValue(legacy);
+  ASSERT_TRUE(decoded.ok());
+  EXPECT_EQ(decoded.value().start_ts, 101U);
+  EXPECT_EQ(decoded.value().ttl_ms, 3000U);
+  EXPECT_EQ(decoded.value().expire_at_ms, 0U);
+  EXPECT_EQ(decoded.value().primary_key, "primary");
+}
+
+TEST(MvccCodecTest, RejectsCurrentLockWithoutExpiry) {
+  std::string current;
+  current.push_back(static_cast<char>(2));
+  AppendUint64BigEndian(101, &current);
+  AppendUint64BigEndian(3000, &current);
+  AppendUint64BigEndian(0, &current);
+  current.append("primary");
+
+  const StatusOr<MvccLockRecord> decoded =
+      DecodeLockValue(current);
+  ASSERT_FALSE(decoded.ok());
+  EXPECT_EQ(decoded.status().code(), raftkv::Code::kCorruption);
 }
 
 TEST(MvccCodecTest, EncodesAndDecodesWriteValue) {
@@ -138,6 +178,11 @@ TEST(MvccCodecTest, RejectsInvalidRecordValues) {
   MvccLockRecord invalid_lock;
   invalid_lock.primary_key = "L_key";
   invalid_lock.start_ts = 0;
+  invalid_lock.ttl_ms = 1;
+  invalid_lock.expire_at_ms = 1;
+  EXPECT_FALSE(EncodeLockValue(invalid_lock).ok());
+  invalid_lock.start_ts = 1;
+  invalid_lock.expire_at_ms = 0;
   EXPECT_FALSE(EncodeLockValue(invalid_lock).ok());
 
   MvccWriteRecord invalid_write;

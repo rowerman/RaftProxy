@@ -107,6 +107,7 @@ class FakeBackend final : public TxnBackend {
     record.primary_key.assign(primary_key);
     record.start_ts = start_ts;
     record.ttl_ms = 3000;
+    record.expire_at_ms = start_ts + 3000;
     StatusOr<std::string> value = EncodeLockValue(record);
     if (!value.ok()) {
       throw std::runtime_error(value.status().ToString());
@@ -173,15 +174,18 @@ class FakeLockResolver final : public TxnLockResolver {
   std::size_t call_count = 0;
   std::string user_key;
   MvccLockRecord lock;
+  std::string lock_value;
   std::uint64_t read_ts = 0;
 
   Task<raftkv::Status> Resolve(
       std::string_view key,
       const MvccLockRecord& lock_record,
+      std::string_view encoded_lock,
       std::uint64_t timestamp) override {
     ++call_count;
     user_key.assign(key);
     lock = lock_record;
+    lock_value.assign(encoded_lock);
     read_ts = timestamp;
     co_return result;
   }
@@ -303,6 +307,10 @@ TEST(TxnContextTest, ResolvesOnlyLocksThatCanAffectSnapshot) {
   EXPECT_EQ(resolver.call_count, 1U);
   EXPECT_EQ(resolver.user_key, "resolved");
   EXPECT_EQ(resolver.lock.start_ts, 90U);
+  StatusOr<std::string> encoded_lock =
+      EncodeLockValue(resolver.lock);
+  ASSERT_TRUE(encoded_lock.ok());
+  EXPECT_EQ(resolver.lock_value, encoded_lock.value());
   EXPECT_EQ(resolver.read_ts, 100U);
 
   backend.StoreLock("newer", "L_newer", 110);

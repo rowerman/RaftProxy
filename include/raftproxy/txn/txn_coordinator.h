@@ -11,6 +11,7 @@
 #include "raftproxy/coro/task.h"
 #include "raftproxy/route/pd_client.h"
 #include "raftproxy/storage_client/kv_backend_client.h"
+#include "raftproxy/txn/lock_resolver.h"
 #include "raftproxy/txn/txn_context.h"
 
 namespace raftproxy {
@@ -44,7 +45,8 @@ class TxnCoordinatorBackend {
 
 // 将事务端口连接到 RegionCache 与 KvBackendClient。
 class KvTxnBackend final : public TxnBackend,
-                           public TxnCoordinatorBackend {
+                           public TxnCoordinatorBackend,
+                           public LockResolverBackend {
  public:
   KvTxnBackend(RegionCache* region_cache,
                KvBackendClient* backend);
@@ -69,6 +71,11 @@ class KvTxnBackend final : public TxnBackend,
       std::string_view routing_key,
       std::vector<KvWriteEntry> writes,
       std::vector<KvCondition> conditions) override;
+  Task<StatusOr<KvScanResult>> Scan(
+      std::string_view routing_key,
+      std::string_view start_key,
+      std::string_view end_key,
+      std::size_t limit) override;
 
  private:
   RegionCache* region_cache_;
@@ -80,6 +87,7 @@ class TxnCoordinator {
  public:
   TxnCoordinator(TxnTimestampOracle* timestamp_oracle,
                  TxnCoordinatorBackend* backend,
+                 TxnLockResolver* lock_resolver,
                  TxnCoordinatorOptions options = {});
   ~TxnCoordinator() = default;
 
@@ -104,6 +112,7 @@ class TxnCoordinator {
 
   TxnTimestampOracle* timestamp_oracle_;
   TxnCoordinatorBackend* backend_;
+  TxnLockResolver* lock_resolver_;
   TxnCoordinatorOptions options_;
 };
 

@@ -53,6 +53,7 @@ class NoopLockResolver final : public TxnLockResolver {
   Task<raftkv::Status> Resolve(
       std::string_view,
       const MvccLockRecord&,
+      std::string_view,
       std::uint64_t) override {
     co_return raftkv::Status::OK();
   }
@@ -223,7 +224,7 @@ struct TransactionFixture {
 
   TransactionFixture()
       : context(&oracle, &backend, &resolver),
-        coordinator(&oracle, &backend) {
+        coordinator(&oracle, &backend, &resolver) {
     backend.SetRegion("a-account", 1);
     backend.SetRegion("m-account", 2);
     backend.SetRegion("z-account", 3);
@@ -354,6 +355,7 @@ TEST(TxnCoordinatorTest, RollbackDoesNotDeleteAnotherTransactionsLock) {
   lock.primary_key = "L_other";
   lock.start_ts = 999;
   lock.ttl_ms = 3000;
+  lock.expire_at_ms = 3999;
   StatusOr<std::string> lock_value = EncodeLockValue(lock);
   StatusOr<std::string> lock_key = EncodeLockKey("a-account");
   ASSERT_TRUE(lock_value.ok());
@@ -368,15 +370,21 @@ TEST(TxnCoordinatorTest, RollbackDoesNotDeleteAnotherTransactionsLock) {
 
 TEST(TxnCoordinatorTest, RejectsInvalidLifecycleAndBatches) {
   TransactionFixture fixture;
-  EXPECT_THROW(TxnCoordinator(nullptr, &fixture.backend),
+  EXPECT_THROW(TxnCoordinator(
+                   nullptr, &fixture.backend, &fixture.resolver),
                std::invalid_argument);
-  EXPECT_THROW(TxnCoordinator(&fixture.oracle, nullptr),
+  EXPECT_THROW(TxnCoordinator(
+                   &fixture.oracle, nullptr, &fixture.resolver),
+               std::invalid_argument);
+  EXPECT_THROW(TxnCoordinator(
+                   &fixture.oracle, &fixture.backend, nullptr),
                std::invalid_argument);
   TxnCoordinatorOptions invalid_options;
   invalid_options.lock_ttl_ms = 0;
   EXPECT_THROW(
       TxnCoordinator(
-          &fixture.oracle, &fixture.backend, invalid_options),
+          &fixture.oracle, &fixture.backend, &fixture.resolver,
+          invalid_options),
       std::invalid_argument);
 
   const raftkv::Status not_started =

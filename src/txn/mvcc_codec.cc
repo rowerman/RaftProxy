@@ -14,7 +14,9 @@ constexpr std::string_view kDataPrefix = "D_";
 constexpr std::string_view kWritePrefix = "W_";
 constexpr std::size_t kTimestampSize = sizeof(std::uint64_t);
 constexpr char kTimestampSeparator = '_';
-constexpr unsigned char kValueVersion = 1;
+constexpr unsigned char kLockValueVersion = 2;
+constexpr unsigned char kLegacyLockValueVersion = 1;
+constexpr unsigned char kWriteValueVersion = 1;
 
 void AppendUint64BigEndian(
     std::uint64_t value, std::string* output) {
@@ -132,13 +134,21 @@ StatusOr<std::string> EncodeLockValue(
   if (record.start_ts == 0) {
     return raftkv::Status::InvalidArgument("MVCC 时间戳不能为 0");
   }
+  if (record.ttl_ms == 0) {
+    return raftkv::Status::InvalidArgument("MVCC Lock TTL 不能为 0");
+  }
+  if (record.expire_at_ms == 0) {
+    return raftkv::Status::InvalidArgument(
+        "MVCC Lock 过期时间不能为 0");
+  }
 
   std::string encoded;
-  encoded.reserve(1 + 2 * sizeof(std::uint64_t) +
+  encoded.reserve(1 + 3 * sizeof(std::uint64_t) +
                   record.primary_key.size());
-  encoded.push_back(static_cast<char>(kValueVersion));
+  encoded.push_back(static_cast<char>(kLockValueVersion));
   AppendUint64BigEndian(record.start_ts, &encoded);
   AppendUint64BigEndian(record.ttl_ms, &encoded);
+  AppendUint64BigEndian(record.expire_at_ms, &encoded);
   encoded.append(record.primary_key);
   return encoded;
 }
@@ -155,7 +165,7 @@ StatusOr<std::string> EncodeWriteValue(
 
   std::string encoded;
   encoded.reserve(1 + sizeof(std::uint64_t) + 1);
-  encoded.push_back(static_cast<char>(kValueVersion));
+  encoded.push_back(static_cast<char>(kWriteValueVersion));
   AppendUint64BigEndian(record.start_ts, &encoded);
   encoded.push_back(
       static_cast<char>(record.operation));
@@ -164,20 +174,38 @@ StatusOr<std::string> EncodeWriteValue(
 
 StatusOr<MvccLockRecord> DecodeLockValue(
     std::string_view value) {
-  constexpr std::size_t kFixedSize =
+  if (value.empty()) {
+    return raftkv::Status::Corruption("MVCC Lock 记录值已损坏");
+  }
+
+  const auto version = static_cast<unsigned char>(value[0]);
+  constexpr std::size_t kLegacyFixedSize =
       1 + 2 * sizeof(std::uint64_t);
-  if (value.size() <= kFixedSize ||
-      static_cast<unsigned char>(value[0]) != kValueVersion) {
+  constexpr std::size_t kCurrentFixedSize =
+      1 + 3 * sizeof(std::uint64_t);
+  if ((version == kLegacyLockValueVersion &&
+       value.size() <= kLegacyFixedSize) ||
+      (version == kLockValueVersion &&
+       value.size() <= kCurrentFixedSize) ||
+      (version != kLegacyLockValueVersion &&
+       version != kLockValueVersion)) {
     return raftkv::Status::Corruption("MVCC Lock 记录值已损坏");
   }
 
   MvccLockRecord record;
   record.start_ts = ReadUint64BigEndian(value.substr(1, 8));
   record.ttl_ms = ReadUint64BigEndian(value.substr(9, 8));
-  record.primary_key.assign(value.substr(kFixedSize));
-  if (record.start_ts == 0) {
+  if (version == kLockValueVersion) {
+    record.expire_at_ms =
+        ReadUint64BigEndian(value.substr(17, 8));
+    record.primary_key.assign(value.substr(kCurrentFixedSize));
+  } else {
+    record.primary_key.assign(value.substr(kLegacyFixedSize));
+  }
+  if (record.start_ts == 0 || record.ttl_ms == 0 ||
+      (version == kLockValueVersion && record.expire_at_ms == 0)) {
     return raftkv::Status::Corruption(
-        "MVCC Lock 记录时间戳无效");
+        "MVCC Lock 记录字段无效");
   }
   return record;
 }
@@ -187,7 +215,7 @@ StatusOr<MvccWriteRecord> DecodeWriteValue(
   constexpr std::size_t kEncodedSize =
       1 + sizeof(std::uint64_t) + 1;
   if (value.size() != kEncodedSize ||
-      static_cast<unsigned char>(value[0]) != kValueVersion) {
+      static_cast<unsigned char>(value[0]) != kWriteValueVersion) {
     return raftkv::Status::Corruption("MVCC Write 记录值已损坏");
   }
 

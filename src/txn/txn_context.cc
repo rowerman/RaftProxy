@@ -203,7 +203,7 @@ Task<raftkv::Status> TxnContext::ResolveVisibleLock(
   }
 
   co_return co_await lock_resolver_->Resolve(
-      user_key, lock.value(), start_ts_);
+      user_key, lock.value(), response.value().value, start_ts_);
 }
 
 Task<StatusOr<TxnGetResult>> TxnContext::ReadCommitted(

@@ -64,7 +64,7 @@ class TxnBackend {
       std::size_t limit) = 0;
 };
 
-// 处理读取路径遇到的悬挂锁；具体实现由 F5.4 LockResolver 提供。
+// 处理读路径或 Prewrite 遇到的悬挂锁；具体实现由 LockResolver 提供。
 class TxnLockResolver {
  public:
   virtual ~TxnLockResolver() = default;
@@ -72,6 +72,7 @@ class TxnLockResolver {
   virtual Task<raftkv::Status> Resolve(
       std::string_view user_key,
       const MvccLockRecord& lock,
+      std::string_view lock_value,
       std::uint64_t read_ts) = 0;
 };
 

@@ -1,8 +1,10 @@
 #include "raftproxy/txn/txn_coordinator.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -59,9 +61,71 @@ std::string WritePrefix(std::string_view user_key) {
   return prefix;
 }
 
+std::uint64_t NowMillis() {
+  const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch());
+  return now.count() <= 0 ? 1 : static_cast<std::uint64_t>(now.count());
+}
+
+StatusOr<std::uint64_t> ExpireAt(
+    std::uint64_t ttl_ms) {
+  const std::uint64_t now = NowMillis();
+  if (now > std::numeric_limits<std::uint64_t>::max() - ttl_ms) {
+    return raftkv::Status::InvalidArgument(
+        "事务 Lock 过期时间溢出");
+  }
+  return now + ttl_ms;
+}
+
+Task<StatusOr<bool>> ResolvePrewriteConflicts(
+    TxnCoordinatorBackend* backend,
+    TxnLockResolver* resolver,
+    const RegionWrites& region,
+    std::uint64_t read_ts) {
+  if (resolver == nullptr) {
+    co_return false;
+  }
+
+  bool resolved = false;
+  for (const TxnWrite& write : region.writes) {
+    StatusOr<std::string> lock_key = EncodeLockKey(write.key);
+    if (!lock_key.ok()) {
+      co_return lock_key.status();
+    }
+    StatusOr<KvResponse> response =
+        co_await backend->Get(write.key, lock_key.value());
+    if (!response.ok()) {
+      co_return response.status();
+    }
+    if (response.value().status == KvResponseStatus::kNotFound) {
+      continue;
+    }
+    if (response.value().status != KvResponseStatus::kOk) {
+      co_return MapKvFailure(response.value());
+    }
+
+    StatusOr<MvccLockRecord> lock =
+        DecodeLockValue(response.value().value);
+    if (!lock.ok()) {
+      co_return lock.status();
+    }
+    if (lock.value().start_ts > read_ts) {
+      continue;
+    }
+    const raftkv::Status status = co_await resolver->Resolve(
+        write.key, lock.value(), response.value().value, read_ts);
+    if (!status.ok()) {
+      co_return status;
+    }
+    resolved = true;
+  }
+  co_return resolved;
+}
+
 Task<raftkv::Status> PrewriteRegion(
     TxnCoordinatorBackend* backend,
     RegionWrites region,
+    TxnLockResolver* resolver,
     std::string primary_key,
     std::uint64_t start_ts,
     std::uint64_t ttl_ms) {
@@ -69,6 +133,10 @@ Task<raftkv::Status> PrewriteRegion(
   std::vector<KvCondition> conditions;
   physical_writes.reserve(region.writes.size() * 2);
   conditions.reserve(region.writes.size() * 2);
+  StatusOr<std::uint64_t> expire_at = ExpireAt(ttl_ms);
+  if (!expire_at.ok()) {
+    co_return expire_at.status();
+  }
 
   for (const TxnWrite& write : region.writes) {
     StatusOr<std::string> lock_key = EncodeLockKey(write.key);
@@ -85,6 +153,7 @@ Task<raftkv::Status> PrewriteRegion(
     lock.primary_key = primary_key;
     lock.start_ts = start_ts;
     lock.ttl_ms = ttl_ms;
+    lock.expire_at_ms = expire_at.value();
     StatusOr<std::string> lock_value = EncodeLockValue(lock);
     if (!lock_value.ok()) {
       co_return lock_value.status();
@@ -118,6 +187,21 @@ Task<raftkv::Status> PrewriteRegion(
     }
   }
 
+  const raftkv::Status first_status = co_await backend->AtomicBatch(
+      region.routing_key, physical_writes, conditions);
+  if (first_status.ok()) {
+    co_return first_status;
+  }
+
+  StatusOr<bool> resolved = co_await ResolvePrewriteConflicts(
+      backend, resolver, region, start_ts);
+  if (!resolved.ok()) {
+    co_return resolved.status();
+  }
+  if (!resolved.value()) {
+    co_return first_status;
+  }
+  // 冲突锁清理后沿用原条件重试一次，新的并发锁仍会使本次事务失败。
   co_return co_await backend->AtomicBatch(
       region.routing_key, std::move(physical_writes),
       std::move(conditions));
@@ -128,8 +212,7 @@ Task<raftkv::Status> CommitKey(
     const TxnWrite& write,
     std::string_view primary_key,
     std::uint64_t start_ts,
-    std::uint64_t commit_ts,
-    std::uint64_t ttl_ms) {
+    std::uint64_t commit_ts) {
   StatusOr<std::string> lock_key = EncodeLockKey(write.key);
   StatusOr<std::string> write_key =
       EncodeWriteKey(write.key, commit_ts);
@@ -140,13 +223,47 @@ Task<raftkv::Status> CommitKey(
     co_return write_key.status();
   }
 
-  MvccLockRecord lock;
-  lock.primary_key.assign(primary_key);
-  lock.start_ts = start_ts;
-  lock.ttl_ms = ttl_ms;
-  StatusOr<std::string> lock_value = EncodeLockValue(lock);
-  if (!lock_value.ok()) {
-    co_return lock_value.status();
+  StatusOr<KvResponse> current =
+      co_await backend->Get(write.key, lock_key.value());
+  if (!current.ok()) {
+    co_return current.status();
+  }
+  if (current.value().status == KvResponseStatus::kNotFound) {
+    StatusOr<KvResponse> committed =
+        co_await backend->Get(write.key, write_key.value());
+    if (!committed.ok()) {
+      co_return committed.status();
+    }
+    if (committed.value().status == KvResponseStatus::kNotFound) {
+      co_return raftkv::Status::NotFound("待提交 Lock 不存在");
+    }
+    if (committed.value().status != KvResponseStatus::kOk) {
+      co_return MapKvFailure(committed.value());
+    }
+    StatusOr<MvccWriteRecord> existing =
+        DecodeWriteValue(committed.value().value);
+    if (!existing.ok()) {
+      co_return existing.status();
+    }
+    if (existing.value().start_ts != start_ts) {
+      co_return raftkv::Status::Corruption(
+          "已存在的 Commit 记录属于其他事务");
+    }
+    co_return raftkv::Status::OK();
+  }
+  if (current.value().status != KvResponseStatus::kOk) {
+    co_return MapKvFailure(current.value());
+  }
+
+  StatusOr<MvccLockRecord> lock =
+      DecodeLockValue(current.value().value);
+  if (!lock.ok()) {
+    co_return lock.status();
+  }
+  if (lock.value().start_ts != start_ts ||
+      lock.value().primary_key != primary_key) {
+    co_return raftkv::Status::InvalidArgument(
+        "提交 Lock 与事务不匹配");
   }
 
   MvccWriteRecord write_record;
@@ -164,7 +281,7 @@ Task<raftkv::Status> CommitKey(
   KvCondition owns_lock;
   owns_lock.type = KvConditionType::kKeyEquals;
   owns_lock.key = lock_key.value();
-  owns_lock.value = lock_value.value();
+  owns_lock.value = current.value().value;
 
   std::vector<KvWriteEntry> physical_writes;
   physical_writes.push_back(KvWriteEntry{
@@ -296,18 +413,32 @@ Task<raftkv::Status> KvTxnBackend::AtomicBatch(
   co_return AbsorbKvResponse(response);
 }
 
+Task<StatusOr<KvScanResult>> KvTxnBackend::Scan(
+    std::string_view routing_key,
+    std::string_view start_key,
+    std::string_view end_key,
+    std::size_t limit) {
+  co_return co_await backend_->ExecuteScan(
+      routing_key, start_key, end_key, limit);
+}
+
 TxnCoordinator::TxnCoordinator(
     TxnTimestampOracle* timestamp_oracle,
     TxnCoordinatorBackend* backend,
+    TxnLockResolver* lock_resolver,
     TxnCoordinatorOptions options)
     : timestamp_oracle_(timestamp_oracle),
       backend_(backend),
+      lock_resolver_(lock_resolver),
       options_(options) {
   if (timestamp_oracle_ == nullptr) {
     throw std::invalid_argument("TxnCoordinator 缺少时间戳服务");
   }
   if (backend_ == nullptr) {
     throw std::invalid_argument("TxnCoordinator 缺少事务后端");
+  }
+  if (lock_resolver_ == nullptr) {
+    throw std::invalid_argument("TxnCoordinator 缺少锁解析器");
   }
   if (options_.lock_ttl_ms == 0) {
     throw std::invalid_argument("事务 Lock TTL 不能为 0");
@@ -359,7 +490,7 @@ Task<raftkv::Status> TxnCoordinator::Prewrite(
   for (auto& [unused, region] : grouped) {
     static_cast<void>(unused);
     tasks.push_back(PrewriteRegion(
-        backend_, std::move(region), primary_key,
+        backend_, std::move(region), lock_resolver_, primary_key,
         ctx->start_ts(), options_.lock_ttl_ms));
   }
 
@@ -401,7 +532,7 @@ Task<raftkv::Status> TxnCoordinator::Commit(
   const std::string primary_key = writes.front().key;
   raftkv::Status primary_status = co_await CommitKey(
       backend_, writes.front(), primary_key,
-      ctx->start_ts(), timestamp.value(), options_.lock_ttl_ms);
+      ctx->start_ts(), timestamp.value());
   if (!primary_status.ok()) {
     co_await RollbackKeysInternal(
         ctx->start_ts(), UserKeys(*ctx));
@@ -415,8 +546,7 @@ Task<raftkv::Status> TxnCoordinator::Commit(
   for (std::size_t index = 1; index < writes.size(); ++index) {
     tasks.push_back(CommitKey(
         backend_, writes[index], primary_key,
-        ctx->start_ts(), timestamp.value(),
-        options_.lock_ttl_ms));
+        ctx->start_ts(), timestamp.value()));
   }
   if (!tasks.empty()) {
     static_cast<void>(co_await WhenAll(std::move(tasks)));

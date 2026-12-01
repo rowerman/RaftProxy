@@ -168,7 +168,7 @@
   - `Task<void> RollbackKeys(uint64_t start_ts, const std::vector<std::string>& keys)`。
 - **测试验收**：模拟跨 3 个分片的转账事务，分别在 Prewrite 后和 Primary Commit 后注入故障，验证原子性 100% 成立。
 
-### [ ] F5.4 `LockResolver` 悬挂锁探测与自愈清理
+### [x] F5.4 `LockResolver` 悬挂锁探测与自愈清理
 
 - **目标**：读/写遇到过期或崩溃事务留下的 Lock 时，自动反查 Primary Key 的 Write 记录决定 Rollforward（补提交）或 Rollback（回滚清理）。
 - **文件位置**：`include/raftproxy/txn/lock_resolver.h`、`src/txn/lock_resolver.cc`

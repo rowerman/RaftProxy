@@ -350,6 +350,11 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/txn/mvcc_codec.cc")
       src/txn/txn_coordinator.cc
     )
   endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/txn/lock_resolver.cc")
+    target_sources(raftproxy_txn PRIVATE
+      src/txn/lock_resolver.cc
+    )
+  endif()
   target_include_directories(raftproxy_txn PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
   )
@@ -414,6 +419,25 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/txn/mvcc_codec.cc")
 
     add_test(NAME txn_coordinator_test COMMAND txn_coordinator_test)
     set_tests_properties(txn_coordinator_test PROPERTIES TIMEOUT 30)
+  endif()
+
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/txn/lock_resolver.cc")
+    add_executable(lock_resolver_test
+      tests/unit/lock_resolver_test.cc
+    )
+    target_link_libraries(lock_resolver_test PRIVATE
+      raftproxy_txn
+      GTest::gtest_main
+    )
+
+    if(RAFTPROXY_TSAN_TEST_LAUNCHER)
+      set_property(TARGET lock_resolver_test PROPERTY
+        CROSSCOMPILING_EMULATOR "${RAFTPROXY_TSAN_TEST_LAUNCHER}"
+      )
+    endif()
+
+    add_test(NAME lock_resolver_test COMMAND lock_resolver_test)
+    set_tests_properties(lock_resolver_test PROPERTIES TIMEOUT 30)
   endif()
 endif()
 

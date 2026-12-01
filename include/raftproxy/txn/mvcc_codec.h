@@ -34,6 +34,7 @@ struct MvccLockRecord {
   std::string primary_key;
   std::uint64_t start_ts = 0;
   std::uint64_t ttl_ms = 0;
+  std::uint64_t expire_at_ms = 0;
 };
 
 // Write 记录值；commit_ts 编码在 Write Key 中。

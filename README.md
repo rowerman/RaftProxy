@@ -1,6 +1,8 @@
 # RaftProxy
 
-RaftProxy 是面向 RaftKV 与 RaftPD 的 C++20 接入网关与事务协调器。当前完成 Phase 0 工程脚手架，业务模块按 `proxy_feature_record.md` 的 Feature 顺序推进。
+RaftProxy 是面向 RaftKV 与 RaftPD 的 C++20 接入网关与事务协调器。当前已完成
+Phase 1 至 Phase 5，下一项为 Phase 6 / F6.1 服务端组装与会话管理。业务模块按
+`proxy_feature_record.md` 的 Feature 顺序推进。
 
 ## 构建
 
