@@ -152,7 +152,7 @@
 - **文件位置**：`include/raftproxy/txn/mvcc_codec.h`、`src/txn/mvcc_codec.cc`
 - **测试验收**：编码不同时间戳的同一 Key，验证按字典序扫描时最新时间戳排在最前。
 
-### [ ] F5.2 `TxnContext` 本地写缓冲与快照读（SI）
+### [x] F5.2 `TxnContext` 本地写缓冲与快照读（SI）
 
 - **目标**：支持 `BEGIN` 申请 `start_ts`；事务内 `SET/DEL` 写入本地缓冲，`GET` 优先读本地缓冲（Read-Your-Own-Writes），未命中则按 `start_ts` 查后端已提交最新可见版本（遇他人锁则等待/触发 LockResolve）。
 - **文件位置**：`include/raftproxy/txn/txn_context.h`、`src/txn/txn_context.cc`

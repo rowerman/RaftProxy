@@ -340,6 +340,11 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/txn/mvcc_codec.cc")
   add_library(raftproxy_txn STATIC
     src/txn/mvcc_codec.cc
   )
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/txn/txn_context.cc")
+    target_sources(raftproxy_txn PRIVATE
+      src/txn/txn_context.cc
+    )
+  endif()
   target_include_directories(raftproxy_txn PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
   )
@@ -364,6 +369,25 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/txn/mvcc_codec.cc")
 
   add_test(NAME mvcc_codec_test COMMAND mvcc_codec_test)
   set_tests_properties(mvcc_codec_test PROPERTIES TIMEOUT 15)
+
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/txn/txn_context.cc")
+    add_executable(txn_context_test
+      tests/unit/txn_context_test.cc
+    )
+    target_link_libraries(txn_context_test PRIVATE
+      raftproxy_txn
+      GTest::gtest_main
+    )
+
+    if(RAFTPROXY_TSAN_TEST_LAUNCHER)
+      set_property(TARGET txn_context_test PROPERTY
+        CROSSCOMPILING_EMULATOR "${RAFTPROXY_TSAN_TEST_LAUNCHER}"
+      )
+    endif()
+
+    add_test(NAME txn_context_test COMMAND txn_context_test)
+    set_tests_properties(txn_context_test PROPERTIES TIMEOUT 15)
+  endif()
 endif()
 
 add_executable(rpc_awaiter_test tests/unit/rpc_awaiter_test.cc)
