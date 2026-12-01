@@ -336,6 +336,36 @@ endif()
 add_test(NAME resp_parser_test COMMAND resp_parser_test)
 set_tests_properties(resp_parser_test PROPERTIES TIMEOUT 15)
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/txn/mvcc_codec.cc")
+  add_library(raftproxy_txn STATIC
+    src/txn/mvcc_codec.cc
+  )
+  target_include_directories(raftproxy_txn PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  )
+  target_link_libraries(raftproxy_txn PUBLIC
+    raftproxy_options
+    raftproxy_dependencies
+  )
+
+  add_executable(mvcc_codec_test
+    tests/unit/mvcc_codec_test.cc
+  )
+  target_link_libraries(mvcc_codec_test PRIVATE
+    raftproxy_txn
+    GTest::gtest_main
+  )
+
+  if(RAFTPROXY_TSAN_TEST_LAUNCHER)
+    set_property(TARGET mvcc_codec_test PROPERTY
+      CROSSCOMPILING_EMULATOR "${RAFTPROXY_TSAN_TEST_LAUNCHER}"
+    )
+  endif()
+
+  add_test(NAME mvcc_codec_test COMMAND mvcc_codec_test)
+  set_tests_properties(mvcc_codec_test PROPERTIES TIMEOUT 15)
+endif()
+
 add_executable(rpc_awaiter_test tests/unit/rpc_awaiter_test.cc)
 target_link_libraries(rpc_awaiter_test PRIVATE
   raftproxy_coro

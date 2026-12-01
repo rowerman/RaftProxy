@@ -23,12 +23,21 @@ class RegionCache;
 
 // RaftKV 单次 Scan RPC 的最大条数。
 inline constexpr std::size_t kMaxKvScanLimit = 10000;
+// 单次 BatchWrite 的最大操作数，与 RaftKV 服务端保持一致。
+inline constexpr std::size_t kMaxKvBatchWriteEntries = 1024;
 
 // 单 Key 后端操作。
 enum class KvOperation {
   kGet,
   kPut,
   kDelete,
+};
+
+// BatchWrite 中的一条写操作。
+struct KvWriteEntry {
+  KvOperation operation = KvOperation::kPut;
+  std::string key;
+  std::string value;
 };
 
 // RaftKV 返回的业务结果。
@@ -74,7 +83,7 @@ struct KvBackendClientOptions {
   CircuitBreakerOptions circuit_breaker;
 };
 
-// RaftKV 单 Key 与 Scan 客户端；实例方法必须在 EventLoop 线程调用。
+// RaftKV 单 Key、Scan 与单 Region BatchWrite 客户端。
 class KvBackendClient {
  public:
   KvBackendClient(raftkv::EventLoop* loop,
@@ -91,6 +100,10 @@ class KvBackendClient {
       KvOperation operation,
       std::string_view value = {},
       bool linearizable = true);
+
+  // 将同属一个 Region 的 Put/Delete 作为一次 Raft Proposal 提交。
+  Task<StatusOr<KvResponse>> ExecuteBatchWrite(
+      std::vector<KvWriteEntry> writes);
 
   // 扫描 start_key 所在 Region，返回下一页起点。
   Task<StatusOr<KvScanResult>> ExecuteScan(

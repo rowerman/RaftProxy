@@ -40,13 +40,17 @@ struct MockKvState {
       raftkv::proto::STATUS_CODE_OK;
   raftkv::proto::StatusCode delete_status =
       raftkv::proto::STATUS_CODE_OK;
+  raftkv::proto::StatusCode batch_status =
+      raftkv::proto::STATUS_CODE_OK;
   std::string get_leader_hint;
   std::string put_leader_hint;
   std::string delete_leader_hint;
+  std::string batch_leader_hint;
   std::string value = "initial";
   std::size_t get_count = 0;
   std::size_t put_count = 0;
   std::size_t delete_count = 0;
+  std::size_t batch_count = 0;
   uint64_t put_client_id = 0;
   uint64_t put_sequence = 0;
   std::string put_key;
@@ -54,6 +58,9 @@ struct MockKvState {
   uint64_t delete_client_id = 0;
   uint64_t delete_sequence = 0;
   std::string delete_key;
+  uint64_t batch_client_id = 0;
+  uint64_t batch_sequence = 0;
+  std::vector<raftkv::proto::KvWrite> batch_writes;
   bool deleted = false;
   bool update_pd_on_get = false;
   std::shared_ptr<MockPdState> pd_state;
@@ -190,7 +197,7 @@ raftkv::Status RegisterKvHandlers(
     return status;
   }
 
-  return server->RegisterMethod(
+  status = server->RegisterMethod(
       raftkv::kKvDeleteRpcMethod,
       [state](const raftkv::RpcFrame& frame,
               raftkv::RpcReplyCallback done) {
@@ -218,6 +225,36 @@ raftkv::Status RegisterKvHandlers(
         }
         done(raftkv::Status::OK(), &response);
       });
+  if (!status.ok()) {
+    return status;
+  }
+
+  return server->RegisterMethod(
+      raftkv::kKvBatchWriteRpcMethod,
+      [state](const raftkv::RpcFrame& frame,
+              raftkv::RpcReplyCallback done) {
+        raftkv::proto::KvBatchWriteRequest request;
+        if (!request.ParseFromString(frame.payload)) {
+          done(raftkv::Status::InvalidArgument(
+                   "invalid batch write request"),
+               nullptr);
+          return;
+        }
+
+        ++state->batch_count;
+        state->batch_client_id = request.client_id();
+        state->batch_sequence = request.seq_num();
+        state->batch_writes.assign(
+            request.writes().begin(), request.writes().end());
+
+        raftkv::proto::KvBatchWriteResponse response;
+        response.set_status(state->batch_status);
+        if (state->batch_status != raftkv::proto::STATUS_CODE_OK) {
+          response.set_message("mock batch write failure");
+          response.set_leader_hint(state->batch_leader_hint);
+        }
+        done(raftkv::Status::OK(), &response);
+      });
 }
 
 struct SingleCallSummary {
@@ -235,6 +272,25 @@ Task<void> RunSingleCall(
   try {
     summary->result.emplace(co_await client->ExecuteOnKey(
         key, operation, value, true));
+  } catch (...) {
+    summary->exception = true;
+  }
+  loop->Quit();
+}
+
+struct BatchWriteSummary {
+  std::optional<StatusOr<KvResponse>> result;
+  bool exception = false;
+};
+
+Task<void> RunBatchWrite(
+    raftkv::EventLoop* loop,
+    KvBackendClient* client,
+    std::vector<KvWriteEntry> writes,
+    BatchWriteSummary* summary) {
+  try {
+    summary->result.emplace(
+        co_await client->ExecuteBatchWrite(writes));
   } catch (...) {
     summary->exception = true;
   }
@@ -532,6 +588,154 @@ TEST(KvBackendClientTest, ReusesWriteIdentityAcrossLeaderRetry) {
   old_server.Stop();
 }
 
+TEST(KvBackendClientTest, ExecutesBatchWriteInOneRpc) {
+  raftkv::EventLoop loop;
+  raftkv::RpcServer kv_server(&loop, "kv-backend-batch", 0);
+  raftkv::RpcServer pd_server(&loop, "kv-backend-batch-pd", 0);
+  auto kv_state = std::make_shared<MockKvState>();
+  auto pd_state = std::make_shared<MockPdState>();
+
+  ASSERT_TRUE(RegisterKvHandlers(&kv_server, kv_state).ok());
+  ASSERT_TRUE(kv_server.Start().ok());
+  pd_state->kv_address = Endpoint(kv_server.Port());
+  ASSERT_TRUE(RegisterPdHandler(&pd_server, pd_state).ok());
+  ASSERT_TRUE(pd_server.Start().ok());
+
+  PdClient pd_client(
+      &loop, MakePdOptions(Endpoint(pd_server.Port())));
+  RegionCache cache(&loop, &pd_client);
+  KvBackendClient client(&loop, &cache, MakeBackendOptions());
+  std::vector<KvWriteEntry> writes;
+  writes.push_back(
+      KvWriteEntry{KvOperation::kPut, "L_key", "lock"});
+  writes.push_back(
+      KvWriteEntry{KvOperation::kPut, "D_key", "data"});
+  writes.push_back(
+      KvWriteEntry{KvOperation::kDelete, "old-key", ""});
+  BatchWriteSummary summary;
+  bool timed_out = false;
+  StartDriver(
+      &loop,
+      RunBatchWrite(&loop, &client, std::move(writes), &summary),
+      &timed_out);
+
+  ASSERT_FALSE(timed_out);
+  ASSERT_FALSE(summary.exception);
+  ASSERT_TRUE(summary.result.has_value());
+  ASSERT_TRUE(summary.result->ok());
+  EXPECT_EQ(summary.result->value().status,
+            KvResponseStatus::kOk);
+  EXPECT_EQ(kv_state->put_count, 0U);
+  EXPECT_EQ(kv_state->delete_count, 0U);
+  ASSERT_EQ(kv_state->batch_count, 1U);
+  EXPECT_NE(kv_state->batch_client_id, 0U);
+  EXPECT_NE(kv_state->batch_sequence, 0U);
+  ASSERT_EQ(kv_state->batch_writes.size(), 3U);
+  EXPECT_EQ(kv_state->batch_writes[0].type(),
+            raftkv::proto::KV_COMMAND_TYPE_PUT);
+  EXPECT_EQ(kv_state->batch_writes[0].key(), "L_key");
+  EXPECT_EQ(kv_state->batch_writes[0].value(), "lock");
+  EXPECT_EQ(kv_state->batch_writes[1].key(), "D_key");
+  EXPECT_EQ(kv_state->batch_writes[2].type(),
+            raftkv::proto::KV_COMMAND_TYPE_DELETE);
+  EXPECT_TRUE(kv_state->batch_writes[2].value().empty());
+
+  pd_server.Stop();
+  kv_server.Stop();
+}
+
+TEST(KvBackendClientTest, ReusesBatchIdentityAcrossLeaderRetry) {
+  raftkv::EventLoop loop;
+  raftkv::RpcServer old_server(&loop, "kv-backend-batch-old", 0);
+  raftkv::RpcServer new_server(&loop, "kv-backend-batch-new", 0);
+  raftkv::RpcServer pd_server(&loop, "kv-backend-batch-hint-pd", 0);
+  auto old_state = std::make_shared<MockKvState>();
+  auto new_state = std::make_shared<MockKvState>();
+  auto pd_state = std::make_shared<MockPdState>();
+
+  old_state->batch_status = raftkv::proto::STATUS_CODE_NOT_LEADER;
+  ASSERT_TRUE(RegisterKvHandlers(&old_server, old_state).ok());
+  ASSERT_TRUE(RegisterKvHandlers(&new_server, new_state).ok());
+  ASSERT_TRUE(old_server.Start().ok());
+  ASSERT_TRUE(new_server.Start().ok());
+  old_state->batch_leader_hint = Endpoint(new_server.Port());
+  pd_state->kv_address = Endpoint(old_server.Port());
+  ASSERT_TRUE(RegisterPdHandler(&pd_server, pd_state).ok());
+  ASSERT_TRUE(pd_server.Start().ok());
+
+  PdClient pd_client(
+      &loop, MakePdOptions(Endpoint(pd_server.Port())));
+  RegionCache cache(&loop, &pd_client);
+  KvBackendClient client(&loop, &cache, MakeBackendOptions());
+  std::vector<KvWriteEntry> writes{
+      {KvOperation::kPut, "L_key", "lock"},
+      {KvOperation::kPut, "D_key", "data"},
+  };
+  BatchWriteSummary summary;
+  bool timed_out = false;
+  StartDriver(
+      &loop,
+      RunBatchWrite(&loop, &client, std::move(writes), &summary),
+      &timed_out);
+
+  ASSERT_FALSE(timed_out);
+  ASSERT_FALSE(summary.exception);
+  ASSERT_TRUE(summary.result.has_value());
+  ASSERT_TRUE(summary.result->ok());
+  EXPECT_EQ(old_state->batch_count, 1U);
+  EXPECT_EQ(new_state->batch_count, 1U);
+  EXPECT_EQ(old_state->batch_client_id,
+            new_state->batch_client_id);
+  EXPECT_EQ(old_state->batch_sequence,
+            new_state->batch_sequence);
+  EXPECT_EQ(pd_state->request_count, 1U);
+
+  pd_server.Stop();
+  new_server.Stop();
+  old_server.Stop();
+}
+
+TEST(KvBackendClientTest, RejectsBatchWriteAcrossRegions) {
+  raftkv::EventLoop loop;
+  raftkv::RpcServer kv_server(&loop, "kv-backend-batch-range", 0);
+  raftkv::RpcServer pd_server(&loop, "kv-backend-batch-range-pd", 0);
+  auto kv_state = std::make_shared<MockKvState>();
+  auto pd_state = std::make_shared<MockPdState>();
+
+  ASSERT_TRUE(RegisterKvHandlers(&kv_server, kv_state).ok());
+  ASSERT_TRUE(kv_server.Start().ok());
+  pd_state->kv_address = Endpoint(kv_server.Port());
+  ASSERT_TRUE(RegisterPdHandler(&pd_server, pd_state).ok());
+  ASSERT_TRUE(pd_server.Start().ok());
+
+  PdClient pd_client(
+      &loop, MakePdOptions(Endpoint(pd_server.Port())));
+  RegionCache cache(&loop, &pd_client);
+  KvBackendClient client(&loop, &cache, MakeBackendOptions());
+  std::vector<KvWriteEntry> writes{
+      {KvOperation::kPut, "a", "one"},
+      {KvOperation::kPut, "z", "two"},
+  };
+  BatchWriteSummary summary;
+  bool timed_out = false;
+  StartDriver(
+      &loop,
+      RunBatchWrite(&loop, &client, std::move(writes), &summary),
+      &timed_out);
+
+  ASSERT_FALSE(timed_out);
+  ASSERT_FALSE(summary.exception);
+  ASSERT_TRUE(summary.result.has_value());
+  EXPECT_FALSE(summary.result->ok());
+  EXPECT_EQ(summary.result->status().code(),
+            raftkv::Code::kInvalidArgument);
+  EXPECT_EQ(kv_state->batch_count, 0U);
+  EXPECT_EQ(pd_state->request_count, 1U);
+
+  pd_server.Stop();
+  kv_server.Stop();
+}
+
 TEST(KvBackendClientTest, OpensCircuitThenRecoversThroughHalfOpen) {
   raftkv::EventLoop loop;
   raftkv::RpcServer kv_server(&loop, "kv-backend-circuit", 0);
@@ -664,6 +868,45 @@ TEST(KvBackendClientTest, RejectsInvalidArguments) {
   EXPECT_FALSE(unknown_result.ok());
   EXPECT_EQ(unknown_result.status().code(),
             raftkv::Code::kInvalidArgument);
+
+  std::vector<KvWriteEntry> empty_batch;
+  Task<StatusOr<KvResponse>> empty_batch_call =
+      client.ExecuteBatchWrite(empty_batch);
+  empty_batch_call.Resume();
+  ASSERT_TRUE(empty_batch_call.Done());
+  StatusOr<KvResponse> empty_batch_result =
+      std::move(empty_batch_call).Result();
+  EXPECT_FALSE(empty_batch_result.ok());
+  EXPECT_EQ(empty_batch_result.status().code(),
+            raftkv::Code::kInvalidArgument);
+
+  std::vector<KvWriteEntry> duplicate_batch{
+      {KvOperation::kPut, "same-key", "one"},
+      {KvOperation::kDelete, "same-key", ""},
+  };
+  Task<StatusOr<KvResponse>> duplicate_call =
+      client.ExecuteBatchWrite(duplicate_batch);
+  duplicate_call.Resume();
+  ASSERT_TRUE(duplicate_call.Done());
+  StatusOr<KvResponse> duplicate_result =
+      std::move(duplicate_call).Result();
+  EXPECT_FALSE(duplicate_result.ok());
+  EXPECT_EQ(duplicate_result.status().code(),
+            raftkv::Code::kInvalidArgument);
+
+  std::vector<KvWriteEntry> read_in_batch{
+      {KvOperation::kGet, "key", ""},
+  };
+  Task<StatusOr<KvResponse>> read_batch_call =
+      client.ExecuteBatchWrite(read_in_batch);
+  read_batch_call.Resume();
+  ASSERT_TRUE(read_batch_call.Done());
+  StatusOr<KvResponse> read_batch_result =
+      std::move(read_batch_call).Result();
+  EXPECT_FALSE(read_batch_result.ok());
+  EXPECT_EQ(read_batch_result.status().code(),
+            raftkv::Code::kInvalidArgument);
+
   EXPECT_EQ(pd_state->request_count, 0U);
 
   pd_server.Stop();

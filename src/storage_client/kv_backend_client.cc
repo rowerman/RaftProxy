@@ -12,6 +12,7 @@
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "rpc_kv.pb.h"
@@ -129,6 +130,14 @@ std::optional<std::string> NextKeyAfter(std::string_view key) {
     return next;
   }
   return std::nullopt;
+}
+
+bool KeyInRegion(
+    std::string_view key, const CachedRegion& route) {
+  return (route.start_key.empty() ||
+          key >= route.start_key) &&
+         (route.end_key.empty() ||
+          key < route.end_key);
 }
 
 void ValidateOptions(const KvBackendClientOptions& options) {
@@ -308,6 +317,175 @@ class KvBackendClient::Impl {
     }
 
     co_return raftkv::Status::Timeout("RaftKV 重试次数已耗尽");
+  }
+
+  Task<StatusOr<KvResponse>> ExecuteBatchWrite(
+      std::vector<KvWriteEntry> writes) {
+    if (writes.empty() ||
+        writes.size() > kMaxKvBatchWriteEntries) {
+      co_return raftkv::Status::InvalidArgument(
+          "RaftKV BatchWrite 数量必须在 1 到 1024 之间");
+    }
+
+    std::unordered_set<std::string> keys;
+    for (const KvWriteEntry& write : writes) {
+      if (write.operation != KvOperation::kPut &&
+          write.operation != KvOperation::kDelete) {
+        co_return raftkv::Status::InvalidArgument(
+            "BatchWrite 只允许 Put 或 Delete");
+      }
+      if (write.key.empty()) {
+        co_return raftkv::Status::InvalidArgument(
+            "BatchWrite Key 不能为空");
+      }
+      if (write.operation == KvOperation::kDelete &&
+          !write.value.empty()) {
+        co_return raftkv::Status::InvalidArgument(
+            "BatchWrite Delete 不能携带 value");
+      }
+      if (!keys.insert(write.key).second) {
+        co_return raftkv::Status::InvalidArgument(
+            "BatchWrite 不允许重复 Key");
+      }
+    }
+
+    const std::string routing_key = writes.front().key;
+    StatusOr<CachedRegion> located =
+        co_await region_cache_->LocateKey(routing_key);
+    if (!located.ok()) {
+      co_return located.status();
+    }
+    CachedRegion route = std::move(located).value();
+    for (const KvWriteEntry& write : writes) {
+      if (!KeyInRegion(write.key, route)) {
+        co_return raftkv::Status::InvalidArgument(
+            "BatchWrite 的 Key 必须属于同一 Region");
+      }
+    }
+
+    const uint64_t client_id = client_id_;
+    const uint64_t sequence = NextSequence();
+    std::string leader_override;
+    uint64_t backoff_ms = options_.initial_backoff_ms;
+
+    for (uint32_t attempt = 0;
+         attempt < options_.max_attempts;
+         ++attempt) {
+      const bool last_attempt =
+          attempt + 1 == options_.max_attempts;
+      const std::string& address =
+          leader_override.empty()
+              ? route.leader_address
+              : leader_override;
+
+      StatusOr<StoreChannel*> store_result =
+          FindOrCreateStore(address);
+      if (!store_result.ok()) {
+        co_return store_result.status();
+      }
+      StoreChannel* store = store_result.value();
+      if (!store->breaker.AllowRequest()) {
+        co_return raftkv::Status::Timeout(
+            "RaftKV Store 熔断中: " + address);
+      }
+
+      StatusOr<KvResponse> response_result =
+          co_await CallBatchStore(
+              store->client.get(), client_id, sequence, writes);
+      if (!response_result.ok()) {
+        raftkv::Status status = response_result.status();
+        if (status.code() == raftkv::Code::kTimeout ||
+            status.code() == raftkv::Code::kIOError) {
+          store->breaker.RecordFailure();
+        }
+        if (last_attempt) {
+          co_return status;
+        }
+
+        switch (status.code()) {
+          case raftkv::Code::kNotLeader: {
+            StatusOr<CachedRegion> refreshed = co_await RefreshRoute(
+                route.region_id, routing_key);
+            if (!refreshed.ok()) {
+              co_return refreshed.status();
+            }
+            route = std::move(refreshed).value();
+            for (const KvWriteEntry& write : writes) {
+              if (!KeyInRegion(write.key, route)) {
+                co_return raftkv::Status::InvalidArgument(
+                    "路由刷新后 BatchWrite Key 跨 Region");
+              }
+            }
+            leader_override.clear();
+            break;
+          }
+          case raftkv::Code::kTimeout:
+          case raftkv::Code::kIOError:
+            break;
+          case raftkv::Code::kOk:
+          case raftkv::Code::kNotFound:
+          case raftkv::Code::kCorruption:
+          case raftkv::Code::kInvalidArgument:
+            co_return status;
+        }
+
+        co_await AsyncSleep(loop_, backoff_ms);
+        backoff_ms = NextBackoff(backoff_ms);
+        continue;
+      }
+
+      KvResponse response = std::move(response_result).value();
+      switch (response.status) {
+        case KvResponseStatus::kOk:
+          store->breaker.RecordSuccess();
+          co_return response;
+
+        case KvResponseStatus::kNotLeader: {
+          store->breaker.RecordSuccess();
+          if (last_attempt) {
+            co_return BusinessFailure(response);
+          }
+          if (!response.leader_hint.empty() &&
+              ParseEndpoint(response.leader_hint).has_value()) {
+            leader_override = response.leader_hint;
+          } else {
+            StatusOr<CachedRegion> refreshed = co_await RefreshRoute(
+                route.region_id, routing_key);
+            if (!refreshed.ok()) {
+              co_return refreshed.status();
+            }
+            route = std::move(refreshed).value();
+            for (const KvWriteEntry& write : writes) {
+              if (!KeyInRegion(write.key, route)) {
+                co_return raftkv::Status::InvalidArgument(
+                    "路由刷新后 BatchWrite Key 跨 Region");
+              }
+            }
+            leader_override.clear();
+          }
+          break;
+        }
+
+        case KvResponseStatus::kTimeout:
+          store->breaker.RecordFailure();
+          if (last_attempt) {
+            co_return BusinessFailure(response);
+          }
+          break;
+
+        case KvResponseStatus::kNotFound:
+        case KvResponseStatus::kInvalidArgument:
+        case KvResponseStatus::kInternal:
+          store->breaker.RecordSuccess();
+          co_return BusinessFailure(response);
+      }
+
+      co_await AsyncSleep(loop_, backoff_ms);
+      backoff_ms = NextBackoff(backoff_ms);
+    }
+
+    co_return raftkv::Status::Timeout(
+        "RaftKV BatchWrite 重试次数已耗尽");
   }
 
   Task<StatusOr<KvScanResult>> ExecuteScan(
@@ -632,6 +810,39 @@ class KvBackendClient::Impl {
     co_return ToKvResponse(response.value());
   }
 
+  Task<StatusOr<KvResponse>> CallBatchStore(
+      raftkv::RpcClient* client,
+      uint64_t client_id,
+      uint64_t sequence,
+      const std::vector<KvWriteEntry>& writes) {
+    if (!co_await WaitUntilConnected(client)) {
+      co_return raftkv::Status::Timeout(
+          "RaftKV Store 连接超时");
+    }
+
+    raftkv::proto::KvBatchWriteRequest request;
+    request.set_client_id(client_id);
+    request.set_seq_num(sequence);
+    for (const KvWriteEntry& write : writes) {
+      raftkv::proto::KvWrite* proto_write =
+          request.add_writes();
+      proto_write->set_type(
+          write.operation == KvOperation::kPut
+              ? raftkv::proto::KV_COMMAND_TYPE_PUT
+              : raftkv::proto::KV_COMMAND_TYPE_DELETE);
+      proto_write->set_key(write.key);
+      proto_write->set_value(write.value);
+    }
+    StatusOr<raftkv::proto::KvBatchWriteResponse> response =
+        co_await CoCall<raftkv::proto::KvBatchWriteResponse>(
+            client, raftkv::kKvBatchWriteRpcMethod, request,
+            options_.rpc_timeout_ms);
+    if (!response.ok()) {
+      co_return response.status();
+    }
+    co_return ToKvResponse(response.value());
+  }
+
   Task<StatusOr<KvScanResult>> CallScanStore(
       raftkv::RpcClient* client,
       std::string_view start_key,
@@ -694,6 +905,12 @@ Task<StatusOr<KvResponse>> KvBackendClient::ExecuteOnKey(
     bool linearizable) {
   co_return co_await impl_->ExecuteOnKey(
       key, operation, value, linearizable);
+}
+
+Task<StatusOr<KvResponse>> KvBackendClient::ExecuteBatchWrite(
+    std::vector<KvWriteEntry> writes) {
+  co_return co_await impl_->ExecuteBatchWrite(
+      std::move(writes));
 }
 
 Task<StatusOr<KvScanResult>> KvBackendClient::ExecuteScan(

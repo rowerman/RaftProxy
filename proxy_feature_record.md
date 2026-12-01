@@ -146,7 +146,7 @@
 
 > **阶段目标**：在 `RaftKV` 之上构建真正的跨分片快照隔离与原子提交事务能力。
 
-### [ ] F5.1 MVCC 键值编码与单分片 `BatchWrite` 对接
+### [x] F5.1 MVCC 键值编码与单分片 `BatchWrite` 对接
 
 - **目标**：实现 Lock（`L_<key>`）、Data（`D_<key>_<inv_ts>`）、Write（`W_<key>_<inv_ts>`）三元编码，并确保 `RaftKV` 支持单次 Proposal 原子写入多组 KV。
 - **文件位置**：`include/raftproxy/txn/mvcc_codec.h`、`src/txn/mvcc_codec.cc`
