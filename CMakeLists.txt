@@ -350,3 +350,28 @@ endif()
 
 add_test(NAME rpc_awaiter_test COMMAND rpc_awaiter_test)
 set_tests_properties(rpc_awaiter_test PROPERTIES TIMEOUT 20)
+
+add_library(raftproxy_route STATIC
+  src/route/pd_client.cc
+)
+target_include_directories(raftproxy_route PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_link_libraries(raftproxy_route PUBLIC
+  raftproxy_coro
+)
+
+add_executable(pd_client_test tests/unit/pd_client_test.cc)
+target_link_libraries(pd_client_test PRIVATE
+  raftproxy_route
+  GTest::gtest_main
+)
+
+if(RAFTPROXY_TSAN_TEST_LAUNCHER)
+  set_property(TARGET pd_client_test PROPERTY CROSSCOMPILING_EMULATOR
+    "${RAFTPROXY_TSAN_TEST_LAUNCHER}"
+  )
+endif()
+
+add_test(NAME pd_client_test COMMAND pd_client_test)
+set_tests_properties(pd_client_test PROPERTIES TIMEOUT 20)

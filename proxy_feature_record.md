@@ -90,7 +90,7 @@
 - **返回接口**：`Task<StatusOr<RespMsg>>`；RPC 错误通过 `raftkv::Status` 返回。
 - **测试验收**：用协程并发向测试 `RpcServer` 发起 1,000 次异步调用（含超时用例），验证唤醒与错误处理正确。
 
-### [ ] F3.2 `PdClient` 与 `TsoClient`（TSO 批申请）
+### [x] F3.2 `PdClient` 与 `TsoClient`（TSO 批申请）
 
 - **目标**：实现与 `RaftPD` 集群的连接管理、自动切主重试、`GetRegion` 查询与 `GetTso` 接口。
 - **文件位置**：`include/raftproxy/route/pd_client.h`、`src/route/pd_client.cc`
