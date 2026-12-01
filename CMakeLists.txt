@@ -409,3 +409,66 @@ if(ENABLE_TSAN)
     ENVIRONMENT "TSAN_OPTIONS=suppressions=${RAFTPROXY_TSAN_SUPPRESSIONS}"
   )
 endif()
+
+add_library(raftproxy_circuit_breaker STATIC
+  src/storage_client/circuit_breaker.cc
+)
+target_include_directories(raftproxy_circuit_breaker PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_link_libraries(raftproxy_circuit_breaker PUBLIC
+  raftproxy_options
+)
+
+add_executable(circuit_breaker_test
+  tests/unit/circuit_breaker_test.cc
+)
+target_link_libraries(circuit_breaker_test PRIVATE
+  raftproxy_circuit_breaker
+  GTest::gtest_main
+)
+
+if(RAFTPROXY_TSAN_TEST_LAUNCHER)
+  set_property(TARGET circuit_breaker_test PROPERTY
+    CROSSCOMPILING_EMULATOR "${RAFTPROXY_TSAN_TEST_LAUNCHER}"
+  )
+endif()
+
+add_test(NAME circuit_breaker_test COMMAND circuit_breaker_test)
+set_tests_properties(circuit_breaker_test PROPERTIES TIMEOUT 15)
+
+add_library(raftproxy_storage_client STATIC
+  src/storage_client/kv_backend_client.cc
+)
+target_include_directories(raftproxy_storage_client PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_link_libraries(raftproxy_storage_client PUBLIC
+  raftproxy_options
+  raftproxy_region_cache
+  raftproxy_circuit_breaker
+)
+
+add_executable(kv_backend_client_test
+  tests/unit/kv_backend_client_test.cc
+)
+target_link_libraries(kv_backend_client_test PRIVATE
+  raftproxy_storage_client
+  GTest::gtest_main
+)
+
+if(RAFTPROXY_TSAN_TEST_LAUNCHER)
+  set_property(TARGET kv_backend_client_test PROPERTY
+    CROSSCOMPILING_EMULATOR "${RAFTPROXY_TSAN_TEST_LAUNCHER}"
+  )
+endif()
+
+add_test(NAME kv_backend_client_test COMMAND kv_backend_client_test)
+set_tests_properties(kv_backend_client_test PROPERTIES TIMEOUT 30)
+
+if(ENABLE_TSAN)
+  set_tests_properties(kv_backend_client_test PROPERTIES
+    ENVIRONMENT
+      "TSAN_OPTIONS=suppressions=${RAFTPROXY_TSAN_SUPPRESSIONS}"
+  )
+endif()

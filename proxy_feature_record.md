@@ -111,7 +111,7 @@
   - `Task<StatusOr<CachedRegion>> InvalidateAndRefresh(uint64_t region_id, std::string_view key_hint)`。
 - **测试验收**：100 个协程同时查询同一未知 Key，验证底层只向 Mock PD 发送了 **1 次** `GetRegion` RPC。
 
-### [ ] F3.4 `KvBackendClient` 连接池、熔断器与退避重试
+### [x] F3.4 `KvBackendClient` 连接池、熔断器与退避重试
 
 - **目标**：管理到各 `RaftKV` Store 的长连接池，集成三态熔断器（`Closed / Open / HalfOpen`）与 `NotLeader` 透明重试。
 - **文件位置**：`include/raftproxy/storage_client/kv_backend_client.h`、`include/raftproxy/storage_client/circuit_breaker.h`、`src/storage_client/`
