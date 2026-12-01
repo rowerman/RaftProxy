@@ -61,6 +61,7 @@ struct MockKvState {
   uint64_t batch_client_id = 0;
   uint64_t batch_sequence = 0;
   std::vector<raftkv::proto::KvWrite> batch_writes;
+  std::vector<raftkv::proto::KvWriteCondition> batch_conditions;
   bool deleted = false;
   bool update_pd_on_get = false;
   std::shared_ptr<MockPdState> pd_state;
@@ -246,6 +247,9 @@ raftkv::Status RegisterKvHandlers(
         state->batch_sequence = request.seq_num();
         state->batch_writes.assign(
             request.writes().begin(), request.writes().end());
+        state->batch_conditions.assign(
+            request.conditions().begin(),
+            request.conditions().end());
 
         raftkv::proto::KvBatchWriteResponse response;
         response.set_status(state->batch_status);
@@ -283,6 +287,11 @@ struct BatchWriteSummary {
   bool exception = false;
 };
 
+struct ConditionalWriteSummary {
+  std::optional<StatusOr<KvResponse>> result;
+  bool exception = false;
+};
+
 Task<void> RunBatchWrite(
     raftkv::EventLoop* loop,
     KvBackendClient* client,
@@ -291,6 +300,24 @@ Task<void> RunBatchWrite(
   try {
     summary->result.emplace(
         co_await client->ExecuteBatchWrite(writes));
+  } catch (...) {
+    summary->exception = true;
+  }
+  loop->Quit();
+}
+
+Task<void> RunConditionalBatchWrite(
+    raftkv::EventLoop* loop,
+    KvBackendClient* client,
+    std::string routing_key,
+    std::vector<KvWriteEntry> writes,
+    std::vector<KvCondition> conditions,
+    ConditionalWriteSummary* summary) {
+  try {
+    summary->result.emplace(
+        co_await client->ExecuteCheckAndBatchWrite(
+            routing_key, std::move(writes),
+            std::move(conditions)));
   } catch (...) {
     summary->exception = true;
   }
@@ -639,6 +666,105 @@ TEST(KvBackendClientTest, ExecutesBatchWriteInOneRpc) {
   EXPECT_EQ(kv_state->batch_writes[2].type(),
             raftkv::proto::KV_COMMAND_TYPE_DELETE);
   EXPECT_TRUE(kv_state->batch_writes[2].value().empty());
+
+  pd_server.Stop();
+  kv_server.Stop();
+}
+
+TEST(KvBackendClientTest, ExecutesConditionalBatchWithLogicalRoute) {
+  raftkv::EventLoop loop;
+  raftkv::RpcServer kv_server(
+      &loop, "kv-backend-conditional", 0);
+  raftkv::RpcServer pd_server(
+      &loop, "kv-backend-conditional-pd", 0);
+  auto kv_state = std::make_shared<MockKvState>();
+  auto pd_state = std::make_shared<MockPdState>();
+
+  ASSERT_TRUE(RegisterKvHandlers(&kv_server, kv_state).ok());
+  ASSERT_TRUE(kv_server.Start().ok());
+  pd_state->kv_address = Endpoint(kv_server.Port());
+  ASSERT_TRUE(RegisterPdHandler(&pd_server, pd_state).ok());
+  ASSERT_TRUE(pd_server.Start().ok());
+
+  PdClient pd_client(
+      &loop, MakePdOptions(Endpoint(pd_server.Port())));
+  RegionCache cache(&loop, &pd_client);
+  KvBackendClient client(&loop, &cache, MakeBackendOptions());
+  std::vector<KvWriteEntry> writes{
+      {KvOperation::kPut, "zzz-physical", "value"},
+  };
+  KvCondition condition;
+  condition.type = KvConditionType::kKeyNotExists;
+  condition.key = "zzz-physical";
+  std::vector<KvCondition> conditions{condition};
+  ConditionalWriteSummary summary;
+  bool timed_out = false;
+  StartDriver(
+      &loop,
+      RunConditionalBatchWrite(
+          &loop, &client, "route-key", std::move(writes),
+          std::move(conditions), &summary),
+      &timed_out);
+
+  ASSERT_FALSE(timed_out);
+  ASSERT_FALSE(summary.exception);
+  ASSERT_TRUE(summary.result.has_value());
+  ASSERT_TRUE(summary.result->ok());
+  EXPECT_EQ(summary.result->value().status,
+            KvResponseStatus::kOk);
+  ASSERT_EQ(kv_state->batch_count, 1U);
+  ASSERT_EQ(kv_state->batch_writes.size(), 1U);
+  EXPECT_EQ(kv_state->batch_writes[0].key(), "zzz-physical");
+  ASSERT_EQ(kv_state->batch_conditions.size(), 1U);
+  EXPECT_EQ(
+      kv_state->batch_conditions[0].type(),
+      raftkv::proto::
+          KV_WRITE_CONDITION_TYPE_KEY_NOT_EXISTS);
+  EXPECT_EQ(
+      kv_state->batch_conditions[0].key(), "zzz-physical");
+
+  pd_server.Stop();
+  kv_server.Stop();
+}
+
+TEST(KvBackendClientTest, RejectsInvalidConditionalBatchArguments) {
+  raftkv::EventLoop loop;
+  raftkv::RpcServer kv_server(
+      &loop, "kv-backend-condition-invalid", 0);
+  raftkv::RpcServer pd_server(
+      &loop, "kv-backend-condition-invalid-pd", 0);
+  auto kv_state = std::make_shared<MockKvState>();
+  auto pd_state = std::make_shared<MockPdState>();
+  ASSERT_TRUE(RegisterKvHandlers(&kv_server, kv_state).ok());
+  ASSERT_TRUE(kv_server.Start().ok());
+  pd_state->kv_address = Endpoint(kv_server.Port());
+  ASSERT_TRUE(RegisterPdHandler(&pd_server, pd_state).ok());
+  ASSERT_TRUE(pd_server.Start().ok());
+
+  PdClient pd_client(
+      &loop, MakePdOptions(Endpoint(pd_server.Port())));
+  RegionCache cache(&loop, &pd_client);
+  KvBackendClient client(&loop, &cache, MakeBackendOptions());
+  std::vector<KvWriteEntry> writes{
+      {KvOperation::kPut, "key", "value"},
+  };
+  ConditionalWriteSummary summary;
+  bool timed_out = false;
+  StartDriver(
+      &loop,
+      RunConditionalBatchWrite(
+          &loop, &client, "route-key", std::move(writes),
+          {}, &summary),
+      &timed_out);
+
+  ASSERT_FALSE(timed_out);
+  ASSERT_FALSE(summary.exception);
+  ASSERT_TRUE(summary.result.has_value());
+  EXPECT_FALSE(summary.result->ok());
+  EXPECT_EQ(summary.result->status().code(),
+            raftkv::Code::kInvalidArgument);
+  EXPECT_EQ(kv_state->batch_count, 0U);
+  EXPECT_EQ(pd_state->request_count, 0U);
 
   pd_server.Stop();
   kv_server.Stop();

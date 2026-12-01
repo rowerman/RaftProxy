@@ -345,12 +345,20 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/txn/mvcc_codec.cc")
       src/txn/txn_context.cc
     )
   endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/txn/txn_coordinator.cc")
+    target_sources(raftproxy_txn PRIVATE
+      src/txn/txn_coordinator.cc
+    )
+  endif()
   target_include_directories(raftproxy_txn PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
   )
   target_link_libraries(raftproxy_txn PUBLIC
     raftproxy_options
     raftproxy_dependencies
+    raftproxy_route
+    raftproxy_region_cache
+    raftproxy_storage_client
   )
 
   add_executable(mvcc_codec_test
@@ -387,6 +395,25 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/txn/mvcc_codec.cc")
 
     add_test(NAME txn_context_test COMMAND txn_context_test)
     set_tests_properties(txn_context_test PROPERTIES TIMEOUT 15)
+  endif()
+
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/txn/txn_coordinator.cc")
+    add_executable(txn_coordinator_test
+      tests/unit/txn_coordinator_test.cc
+    )
+    target_link_libraries(txn_coordinator_test PRIVATE
+      raftproxy_txn
+      GTest::gtest_main
+    )
+
+    if(RAFTPROXY_TSAN_TEST_LAUNCHER)
+      set_property(TARGET txn_coordinator_test PROPERTY
+        CROSSCOMPILING_EMULATOR "${RAFTPROXY_TSAN_TEST_LAUNCHER}"
+      )
+    endif()
+
+    add_test(NAME txn_coordinator_test COMMAND txn_coordinator_test)
+    set_tests_properties(txn_coordinator_test PROPERTIES TIMEOUT 30)
   endif()
 endif()
 

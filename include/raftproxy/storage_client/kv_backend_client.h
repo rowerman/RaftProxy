@@ -25,6 +25,8 @@ class RegionCache;
 inline constexpr std::size_t kMaxKvScanLimit = 10000;
 // 单次 BatchWrite 的最大操作数，与 RaftKV 服务端保持一致。
 inline constexpr std::size_t kMaxKvBatchWriteEntries = 1024;
+// 单次条件批量写的最大条件数。
+inline constexpr std::size_t kMaxKvWriteConditions = 2048;
 
 // 单 Key 后端操作。
 enum class KvOperation {
@@ -37,6 +39,21 @@ enum class KvOperation {
 struct KvWriteEntry {
   KvOperation operation = KvOperation::kPut;
   std::string key;
+  std::string value;
+};
+
+// 条件批量写的校验类型。
+enum class KvConditionType {
+  kKeyNotExists,
+  kKeyEquals,
+  kRangeEmpty,
+};
+
+// 写集执行前必须满足的条件。
+struct KvCondition {
+  KvConditionType type = KvConditionType::kKeyNotExists;
+  std::string key;
+  std::string end_key;
   std::string value;
 };
 
@@ -83,7 +100,7 @@ struct KvBackendClientOptions {
   CircuitBreakerOptions circuit_breaker;
 };
 
-// RaftKV 单 Key、Scan 与单 Region BatchWrite 客户端。
+// RaftKV 单 Key、Scan 与单 Region 原子批量写客户端。
 class KvBackendClient {
  public:
   KvBackendClient(raftkv::EventLoop* loop,
@@ -94,8 +111,16 @@ class KvBackendClient {
   KvBackendClient(const KvBackendClient&) = delete;
   KvBackendClient& operator=(const KvBackendClient&) = delete;
 
-  // 按 Key 路由执行 GET、PUT 或 DELETE。
+  // 物理 Key 同时作为路由 Key。
   Task<StatusOr<KvResponse>> ExecuteOnKey(
+      std::string_view key,
+      KvOperation operation,
+      std::string_view value = {},
+      bool linearizable = true);
+
+  // routing_key 决定 Store，key 决定实际读写位置。
+  Task<StatusOr<KvResponse>> ExecuteOnKey(
+      std::string_view routing_key,
       std::string_view key,
       KvOperation operation,
       std::string_view value = {},
@@ -105,8 +130,21 @@ class KvBackendClient {
   Task<StatusOr<KvResponse>> ExecuteBatchWrite(
       std::vector<KvWriteEntry> writes);
 
-  // 扫描 start_key 所在 Region，返回下一页起点。
+  // 条件全部成立后，将写集作为一次 Raft Proposal 提交。
+  Task<StatusOr<KvResponse>> ExecuteCheckAndBatchWrite(
+      std::string_view routing_key,
+      std::vector<KvWriteEntry> writes,
+      std::vector<KvCondition> conditions);
+
+  // 物理 Scan 起点同时作为路由 Key。
   Task<StatusOr<KvScanResult>> ExecuteScan(
+      std::string_view start_key,
+      std::string_view end_key,
+      std::size_t limit);
+
+  // routing_key 决定 Store，扫描范围仍使用物理 Key。
+  Task<StatusOr<KvScanResult>> ExecuteScan(
+      std::string_view routing_key,
       std::string_view start_key,
       std::string_view end_key,
       std::size_t limit);

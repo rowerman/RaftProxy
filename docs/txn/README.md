@@ -7,5 +7,6 @@
 - 当前状态：F5.1 已实现 Lock/Data/Write 三类物理 Key 编解码、逆序时间戳编码，
   以及带版本号的 Lock/Write 记录值编解码；F5.2 已实现 `TxnContext` 的 TSO
   初始化、本地写缓冲、Read-Your-Own-Writes、按 `start_ts` 读取最新已提交版本，
-  并通过独立接口处理可见 Lock。
+  并通过独立接口处理可见 Lock；F5.3 已实现跨 Region `Prewrite`、Primary /
+  Secondary `Commit`、失败回滚和 `KvTxnBackend` 逻辑 Key 路由适配。
 

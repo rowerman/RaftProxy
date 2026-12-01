@@ -158,7 +158,7 @@
 - **文件位置**：`include/raftproxy/txn/txn_context.h`、`src/txn/txn_context.cc`
 - **测试验收**：事务 A 修改 Key 未提交时，事务 B 用更早或并发 `start_ts` 读取，验证 B 读不到 A 的脏数据（防脏读）。
 
-### [ ] F5.3 `TxnCoordinator` 2PC 两阶段提交（`Prewrite` & `Commit`）
+### [x] F5.3 `TxnCoordinator` 2PC 两阶段提交（`Prewrite` & `Commit`）
 
 - **目标**：实现跨分片原子提交：并发 `Prewrite` 检查写冲突并写锁 → 申请 `commit_ts` → 提交 Primary Key → 异步提交 Secondary Keys。
 - **文件位置**：`include/raftproxy/txn/txn_coordinator.h`、`src/txn/txn_coordinator.cc`
