@@ -472,3 +472,39 @@ if(ENABLE_TSAN)
       "TSAN_OPTIONS=suppressions=${RAFTPROXY_TSAN_SUPPRESSIONS}"
   )
 endif()
+
+add_library(raftproxy_server STATIC
+  src/server/command_dispatcher.cc
+)
+target_include_directories(raftproxy_server PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_link_libraries(raftproxy_server PUBLIC
+  raftproxy_options
+  raftproxy_protocol
+  raftproxy_storage_client
+)
+
+add_executable(command_dispatcher_test
+  tests/unit/command_dispatcher_test.cc
+)
+target_link_libraries(command_dispatcher_test PRIVATE
+  raftproxy_server
+  GTest::gtest_main
+)
+
+if(RAFTPROXY_TSAN_TEST_LAUNCHER)
+  set_property(TARGET command_dispatcher_test PROPERTY
+    CROSSCOMPILING_EMULATOR "${RAFTPROXY_TSAN_TEST_LAUNCHER}"
+  )
+endif()
+
+add_test(NAME command_dispatcher_test COMMAND command_dispatcher_test)
+set_tests_properties(command_dispatcher_test PROPERTIES TIMEOUT 30)
+
+if(ENABLE_TSAN)
+  set_tests_properties(command_dispatcher_test PROPERTIES
+    ENVIRONMENT
+      "TSAN_OPTIONS=suppressions=${RAFTPROXY_TSAN_SUPPRESSIONS}"
+  )
+endif()

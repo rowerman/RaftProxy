@@ -125,7 +125,7 @@
 
 > **阶段目标**：实现单 Key 与多 Key 跨分片命令的无锁高并发执行。
 
-### [ ] F4.1 单 Key 命令执行（`GET / SET / DEL`）
+### [x] F4.1 单 Key 命令执行（`GET / SET / DEL`）
 
 - **目标**：将 RESP 命令映射为后端 `RaftKV` 调用，支持非事务模式的直接读写（兼容通用 KV 场景）。
 - **文件位置**：`include/raftproxy/server/command_dispatcher.h`、`src/server/command_dispatcher.cc`
