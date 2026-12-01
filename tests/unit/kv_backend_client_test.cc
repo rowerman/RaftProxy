@@ -28,6 +28,7 @@ constexpr std::size_t kConcurrentCalls = 50;
 
 struct MockPdState {
   std::string kv_address;
+  std::string next_address_after_first_request;
   uint64_t region_id = 41;
   uint64_t epoch_version = 1;
   std::size_t request_count = 0;
@@ -106,6 +107,12 @@ raftkv::Status RegisterPdHandler(
               raftkv::RpcReplyCallback done) {
         ++state->request_count;
         raftpd::proto::GetRegionResponse response;
+        const std::string leader_address = state->kv_address;
+        if (!state->next_address_after_first_request.empty()) {
+          state->kv_address =
+              state->next_address_after_first_request;
+          state->next_address_after_first_request.clear();
+        }
         auto* region = response.mutable_region();
         region->set_id(state->region_id);
         region->set_start_key("");
@@ -116,7 +123,7 @@ raftkv::Status RegisterPdHandler(
         response.mutable_leader()->set_store_id(9);
         response.mutable_leader_store()->set_id(9);
         response.mutable_leader_store()->set_address(
-            state->kv_address);
+            leader_address);
         done(raftkv::Status::OK(), &response);
       });
 }
@@ -561,6 +568,54 @@ TEST(KvBackendClientTest, RefreshesRegionWhenLeaderHintIsMissing) {
   pd_server.Stop();
   new_server.Stop();
   old_server.Stop();
+}
+
+TEST(KvBackendClientTest, RefreshesRegionAfterNetworkFailure) {
+  raftkv::EventLoop loop;
+  raftkv::RpcServer unavailable_server(
+      &loop, "kv-backend-unavailable", 0);
+  raftkv::RpcServer new_server(
+      &loop, "kv-backend-after-network", 0);
+  raftkv::RpcServer pd_server(
+      &loop, "kv-backend-network-pd", 0);
+  auto new_state = std::make_shared<MockKvState>();
+  auto pd_state = std::make_shared<MockPdState>();
+
+  ASSERT_TRUE(unavailable_server.Start().ok());
+  const uint16_t unavailable_port = unavailable_server.Port();
+  ASSERT_TRUE(RegisterKvHandlers(&new_server, new_state).ok());
+  ASSERT_TRUE(new_server.Start().ok());
+  unavailable_server.Stop();
+
+  new_state->value = "network-refreshed";
+  pd_state->kv_address = Endpoint(unavailable_port);
+  pd_state->next_address_after_first_request =
+      Endpoint(new_server.Port());
+  ASSERT_TRUE(RegisterPdHandler(&pd_server, pd_state).ok());
+  ASSERT_TRUE(pd_server.Start().ok());
+
+  PdClient pd_client(
+      &loop, MakePdOptions(Endpoint(pd_server.Port())));
+  RegionCache cache(&loop, &pd_client);
+  KvBackendClient client(&loop, &cache, MakeBackendOptions());
+  SingleCallSummary summary;
+  bool timed_out = false;
+  StartDriver(
+      &loop,
+      RunSingleCall(&loop, &client, "key", KvOperation::kGet, "",
+                    &summary),
+      &timed_out);
+
+  ASSERT_FALSE(timed_out);
+  ASSERT_FALSE(summary.exception);
+  ASSERT_TRUE(summary.result.has_value());
+  ASSERT_TRUE(summary.result->ok());
+  EXPECT_EQ(summary.result->value().value, "network-refreshed");
+  EXPECT_EQ(new_state->get_count, 1U);
+  EXPECT_EQ(pd_state->request_count, 2U);
+
+  pd_server.Stop();
+  new_server.Stop();
 }
 
 TEST(KvBackendClientTest, ReusesWriteIdentityAcrossLeaderRetry) {

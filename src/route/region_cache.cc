@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "raftkv/net/event_loop.h"
+#include "raftproxy/coro/executor.h"
 
 namespace raftproxy {
 namespace {
@@ -276,9 +277,19 @@ class RegionCache::Impl {
   Task<void> RefreshForKeyTask(std::string key,
                                std::shared_ptr<Flight> flight) {
     StatusOr<CachedRegion> result =
-        co_await pd_client_->GetRegionByKey(key);
-    if (result.ok()) {
-      result = PublishRegion(result.value(), key);
+        raftkv::Status::NotLeader("PD 路由刷新未开始");
+    for (std::size_t attempt = 0; attempt < 30; ++attempt) {
+      result = co_await pd_client_->GetRegionByKey(key);
+      if (result.ok()) {
+        result = PublishRegion(result.value(), key);
+        break;
+      }
+      if (result.status().code() != raftkv::Code::kNotLeader ||
+          attempt + 1 == 30) {
+        break;
+      }
+      co_await AsyncSleep(
+          loop_, std::min<std::uint64_t>(100, 10 * (attempt + 1)));
     }
     CompleteFlight(key, std::move(flight), std::move(result));
   }
@@ -314,15 +325,6 @@ class RegionCache::Impl {
   void CompleteFlight(std::string_view key,
                       std::shared_ptr<Flight> flight,
                       StatusOr<CachedRegion> result) {
-    {
-      std::lock_guard<std::mutex> lock(inflight_mutex_);
-      auto iterator = inflight_refreshes_.find(std::string(key));
-      if (iterator != inflight_refreshes_.end() &&
-          iterator->second == flight) {
-        inflight_refreshes_.erase(iterator);
-      }
-    }
-
     std::vector<std::shared_ptr<WaiterRecord>> waiters;
     {
       std::lock_guard<std::mutex> lock(flight->mutex);
@@ -337,6 +339,11 @@ class RegionCache::Impl {
          waiters = std::move(waiters)]() mutable {
           {
             std::lock_guard<std::mutex> lock(inflight_mutex_);
+            auto inflight = inflight_refreshes_.find(flight_key);
+            if (inflight != inflight_refreshes_.end() &&
+                inflight->second == flight) {
+              inflight_refreshes_.erase(inflight);
+            }
             auto entry = refresh_entries_.find(flight_key);
             if (entry != refresh_entries_.end() &&
                 entry->second->flight == flight) {

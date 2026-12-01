@@ -24,6 +24,7 @@ constexpr std::size_t kConcurrentLookups = 100;
 
 struct MockRegionState {
   bool timeout = false;
+  std::size_t not_leader_responses = 0;
   uint64_t region_id = 0;
   std::string start_key;
   std::string end_key;
@@ -82,6 +83,13 @@ raftkv::Status RegisterRegionHandler(
         ++*request_count;
         auto response =
             std::make_shared<raftpd::proto::GetRegionResponse>();
+        if (state->not_leader_responses > 0) {
+          --state->not_leader_responses;
+          response->set_error("NotLeader: pd leader is changing");
+          state->responses.push_back(response);
+          done(raftkv::Status::OK(), response.get());
+          return;
+        }
         if (state->timeout) {
           response->set_error("Timeout: unavailable");
           state->responses.push_back(response);
@@ -297,6 +305,41 @@ TEST(RegionCacheTest, ReusesCachedRouteBeforePdRefresh) {
   EXPECT_TRUE(summary.second->ok());
   EXPECT_EQ(summary.second->value().region_id, 41U);
   EXPECT_EQ(request_count, 1U);
+
+  server.Stop();
+}
+
+TEST(RegionCacheTest, RetriesPdLeaderTransition) {
+  raftkv::EventLoop loop;
+  raftkv::RpcServer server(
+      &loop, "region-cache-pd-transition", 0);
+  auto state = std::make_shared<MockRegionState>();
+  SetRoute(state.get(), 45, "", "z", 1);
+  state->not_leader_responses = 2;
+  std::size_t request_count = 0;
+  ASSERT_TRUE(RegisterRegionHandler(
+      &server, state, &request_count).ok());
+  ASSERT_TRUE(server.Start().ok());
+
+  PdClient pd_client(&loop, MakeOptions(Endpoint(server.Port())));
+  RegionCache cache(&loop, &pd_client);
+  SingleLocateSummary summary;
+  bool timed_out = false;
+  Task<void> driver = RunSingleLocate(
+      &loop, &cache, "transition-key", &summary);
+  loop.QueueInLoop([&] { driver.Resume(); });
+  loop.RunAfter(3000, [&] {
+    timed_out = true;
+    loop.Quit();
+  });
+  loop.Loop();
+
+  ASSERT_FALSE(timed_out);
+  ASSERT_FALSE(summary.exception);
+  ASSERT_TRUE(summary.result.has_value());
+  EXPECT_TRUE(summary.result->ok());
+  EXPECT_EQ(summary.result->value().region_id, 45U);
+  EXPECT_EQ(request_count, 3U);
 
   server.Stop();
 }

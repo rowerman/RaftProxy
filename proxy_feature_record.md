@@ -184,10 +184,14 @@
 - **文件位置**：`include/raftproxy/server/proxy_server.h`、`src/server/proxy_server.cc`、`src/server/main.cc`
 - **测试验收**：使用官方 `redis-cli` 连接 `raftproxy` 执行 `SET`、`GET`、`MGET`、`BEGIN/SET/COMMIT` 全部成功。
 
-### [ ] F6.2 全三件套集成测试与 `redis-benchmark` 压测
+### [x] F6.2 全三件套集成测试与 `redis-benchmark` 压测
 
 - **目标**：拉起完整 `RaftPD` + 多分片 `RaftKV` + `RaftProxy` 集群，跑通高并发混合事务与节点故障测试。
 - **文件位置**：`tests/integration/full_cluster_txn_test.cc`、`scripts/run_benchmark.sh`
 - **验收标准**：
   - 使用 `redis-benchmark -t set,get -P 16 -c 100` 完成 Pipeline 压测，输出 QPS 与 P99 延迟；
   - 在压测期间手动 `kill -9` 一个 `RaftKV` 节点，验证 Proxy 无感切主重试且事务零丢数、零不一致。
+- **实现状态**：`full_cluster_txn_test`、`run_benchmark.sh` 和 CTest
+  `full_cluster_integration` 已加入。当前 RaftPD Agent 上报单个覆盖全键空间的
+  逻辑 Region，因此真实故障测试覆盖三 Voter 副本接管，不宣称多 Region Split。
+  压测报告从 `redis-benchmark --csv` 提取 QPS、P50、P95 和 P99。

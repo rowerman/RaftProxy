@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <coroutine>
 #include <cstddef>
 #include <deque>
 #include <exception>
@@ -105,15 +106,20 @@ class ProxyServer::Impl {
   uint16_t Port() const { return tcp_server_.Port(); }
 
  private:
-  class ConnectionState {
+  class ConnectionState
+      : public std::enable_shared_from_this<ConnectionState> {
    public:
     ConnectionState(
+        raftkv::EventLoop* loop,
         raftkv::TcpConnectionPtr connection,
         std::unique_ptr<SessionHandler> handler,
-        TokenBucketRateLimiter* rate_limiter)
-        : connection_(std::move(connection)),
+        TokenBucketRateLimiter* rate_limiter,
+        std::function<void()> remove_callback)
+        : loop_(loop),
+          connection_(std::move(connection)),
           handler_(std::move(handler)),
-          rate_limiter_(rate_limiter) {}
+          rate_limiter_(rate_limiter),
+          remove_callback_(std::move(remove_callback)) {}
 
     void OnMessage(raftkv::Buffer* input) {
       while (connection_->Connected()) {
@@ -132,7 +138,41 @@ class ProxyServer::Impl {
       StartDrain();
     }
 
+    void OnConnectionClosed() {
+      closing_ = true;
+      commands_.clear();
+      if (drain_task_.has_value() && !drain_task_->Done()) {
+        return;
+      }
+      RemoveSession();
+    }
+
    private:
+    class FinishDrainAwaiter {
+     public:
+      FinishDrainAwaiter(
+          raftkv::EventLoop* loop,
+          std::shared_ptr<ConnectionState> self)
+          : loop_(loop), self_(std::move(self)) {}
+
+      bool await_ready() const noexcept { return false; }
+
+      void await_suspend(std::coroutine_handle<>) {
+        std::shared_ptr<ConnectionState> self = std::move(self_);
+        ConnectionState* state = self.get();
+        loop_->QueueInLoop(
+            [state, self = std::move(self)] {
+              state->FinishDrain();
+            });
+      }
+
+      void await_resume() const noexcept {}
+
+     private:
+      raftkv::EventLoop* loop_;
+      std::shared_ptr<ConnectionState> self_;
+    };
+
     void StartDrain() {
       if (drain_task_.has_value() && !drain_task_->Done()) {
         return;
@@ -146,13 +186,11 @@ class ProxyServer::Impl {
 
       drain_task_.emplace(Drain());
       drain_task_->Resume();
-      if (drain_task_->Done()) {
-        drain_task_.reset();
-      }
     }
 
     Task<void> Drain() {
-      while (connection_->Connected() && !commands_.empty()) {
+      while (!closing_ && connection_->Connected() &&
+             !commands_.empty()) {
         RespValue command = std::move(commands_.front());
         commands_.pop_front();
 
@@ -173,6 +211,24 @@ class ProxyServer::Impl {
         }
         Send(response);
       }
+      co_await FinishDrainAwaiter(
+          loop_, shared_from_this());
+    }
+
+    void FinishDrain() {
+      drain_task_.reset();
+      if (closing_ || !connection_->Connected()) {
+        RemoveSession();
+        return;
+      }
+      StartDrain();
+    }
+
+    void RemoveSession() {
+      if (remove_callback_) {
+        auto callback = std::move(remove_callback_);
+        callback();
+      }
     }
 
     void Send(const RespValue& response) {
@@ -182,11 +238,14 @@ class ProxyServer::Impl {
           raftkv::Slice(output.Peek(), output.ReadableBytes()));
     }
 
+    raftkv::EventLoop* loop_;
     raftkv::TcpConnectionPtr connection_;
     std::unique_ptr<SessionHandler> handler_;
     TokenBucketRateLimiter* rate_limiter_;
+    std::function<void()> remove_callback_;
     std::deque<RespValue> commands_;
     std::optional<Task<void>> drain_task_;
+    bool closing_ = false;
   };
 
   using SessionMap = std::unordered_map<
@@ -202,8 +261,11 @@ class ProxyServer::Impl {
   void HandleConnection(
       const raftkv::TcpConnectionPtr& connection) {
     if (!connection->Connected()) {
-      std::lock_guard<std::mutex> lock(sessions_mutex_);
-      sessions_.erase(connection->Name());
+      std::shared_ptr<ConnectionState> session =
+          FindSession(connection);
+      if (session != nullptr) {
+        session->OnConnectionClosed();
+      }
       return;
     }
 
@@ -219,8 +281,13 @@ class ProxyServer::Impl {
       return;
     }
 
+    const std::string connection_name = connection->Name();
     auto session = std::make_shared<ConnectionState>(
-        connection, std::move(handler), rate_limiter_);
+        loop_, connection, std::move(handler), rate_limiter_,
+        [this, connection_name] {
+          std::lock_guard<std::mutex> lock(sessions_mutex_);
+          sessions_.erase(connection_name);
+        });
     std::lock_guard<std::mutex> lock(sessions_mutex_);
     sessions_.insert_or_assign(connection->Name(), std::move(session));
   }

@@ -28,6 +28,8 @@
 - RESP 协议错误返回 `-ERR Protocol error` 并关闭连接。
 - 停服通过 `std::jthread` 的 `stop_token` 唤醒停服线程，再向 EventLoop 投递
   `TcpServer::Stop()` 和 `Quit()`；EventLoop 退出前会确认停服任务已投递完成。
+- 连接在命令协程执行期间关闭时，会话只标记关闭；当前 `Drain` 结束后再通过
+  EventLoop 回调销毁任务和会话，避免析构正在执行的协程。
 
 ## 可执行程序
 
@@ -42,4 +44,7 @@
   --rate-refill=100000 \
   --lock-ttl-ms=3000
 ```
+
+`raftproxy` 的后端客户端允许 50 次短退避尝试，覆盖一次 RaftKV 选主窗口；
+连接失败后会刷新 PD 路由再重试。
 

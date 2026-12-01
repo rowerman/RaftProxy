@@ -178,7 +178,13 @@ int main(int argc, char** argv) {
   raftproxy::PdClient pd_client(&loop, pd_options);
   raftproxy::TsoClient tso_client(&loop, std::move(pd_options));
   raftproxy::RegionCache region_cache(&loop, &pd_client);
-  raftproxy::KvBackendClient kv_client(&loop, &region_cache);
+  raftproxy::KvBackendClientOptions kv_options;
+  // 覆盖一次 RaftKV 选主窗口；每次网络失败都会刷新 PD 路由。
+  kv_options.max_attempts = 50;
+  kv_options.initial_backoff_ms = 10;
+  kv_options.max_backoff_ms = 250;
+  raftproxy::KvBackendClient kv_client(
+      &loop, &region_cache, kv_options);
   raftproxy::CommandDispatcher dispatcher(&kv_client);
   raftproxy::KvTxnBackend txn_backend(&region_cache, &kv_client);
   raftproxy::LockResolver lock_resolver(&txn_backend);

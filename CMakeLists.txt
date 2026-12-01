@@ -21,6 +21,9 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(ENABLE_ASAN "启用 AddressSanitizer 与 UndefinedBehaviorSanitizer" OFF)
 option(ENABLE_TSAN "启用 ThreadSanitizer" OFF)
+option(RAFTPROXY_ENABLE_FULL_CLUSTER_TEST
+  "启用真实三件套故障与压测测试" ON
+)
 
 if(ENABLE_ASAN AND ENABLE_TSAN)
   message(FATAL_ERROR "ENABLE_ASAN 与 ENABLE_TSAN 不能同时启用")
@@ -700,3 +703,30 @@ add_executable(raftproxy
 target_link_libraries(raftproxy PRIVATE
   raftproxy_server
 )
+
+if(RAFTPROXY_ENABLE_FULL_CLUSTER_TEST)
+  add_executable(full_cluster_txn_test
+    tests/integration/full_cluster_txn_test.cc
+  )
+  target_link_libraries(full_cluster_txn_test PRIVATE
+    raftproxy_protocol
+  )
+
+  if(NOT ENABLE_ASAN AND NOT ENABLE_TSAN)
+    add_test(NAME full_cluster_integration
+      COMMAND bash
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_benchmark.sh"
+        --proxy-bin "$<TARGET_FILE:raftproxy>"
+        --test-bin "$<TARGET_FILE:full_cluster_txn_test>"
+        --build-dir "${CMAKE_CURRENT_BINARY_DIR}"
+        --kv-build-dir "${RAFTKV_SOURCE_DIR}/build"
+        --pd-build-dir "${RAFTPD_SOURCE_DIR}/build"
+        --no-build
+    )
+    set_tests_properties(full_cluster_integration PROPERTIES
+      LABELS "integration"
+      RUN_SERIAL TRUE
+      TIMEOUT 900
+    )
+  endif()
+endif()

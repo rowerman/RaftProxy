@@ -318,8 +318,20 @@ class KvBackendClient::Impl {
       }
       StoreChannel* store = store_result.value();
       if (!store->breaker.AllowRequest()) {
-        co_return raftkv::Status::Timeout(
-            "RaftKV Store 熔断中: " + address);
+        if (last_attempt) {
+          co_return raftkv::Status::Timeout(
+              "RaftKV Store 熔断中: " + address);
+        }
+        StatusOr<CachedRegion> refreshed = co_await RefreshRoute(
+            route.region_id, routing);
+        if (!refreshed.ok()) {
+          co_return refreshed.status();
+        }
+        route = std::move(refreshed).value();
+        leader_override.clear();
+        co_await AsyncSleep(loop_, backoff_ms);
+        backoff_ms = NextBackoff(backoff_ms);
+        continue;
       }
 
       StatusOr<KvResponse> response_result =
@@ -336,7 +348,9 @@ class KvBackendClient::Impl {
         }
 
         switch (status.code()) {
-          case raftkv::Code::kNotLeader: {
+          case raftkv::Code::kNotLeader:
+          case raftkv::Code::kTimeout:
+          case raftkv::Code::kIOError: {
             StatusOr<CachedRegion> refreshed = co_await RefreshRoute(
                 route.region_id, routing);
             if (!refreshed.ok()) {
@@ -346,9 +360,6 @@ class KvBackendClient::Impl {
             leader_override.clear();
             break;
           }
-          case raftkv::Code::kTimeout:
-          case raftkv::Code::kIOError:
-            break;
           case raftkv::Code::kOk:
           case raftkv::Code::kNotFound:
           case raftkv::Code::kCorruption:
@@ -399,6 +410,7 @@ class KvBackendClient::Impl {
           }
           break;
 
+        case KvResponseStatus::kNotFound:
         case KvResponseStatus::kInvalidArgument:
         case KvResponseStatus::kInternal:
           store->breaker.RecordSuccess();
@@ -478,8 +490,26 @@ class KvBackendClient::Impl {
       }
       StoreChannel* store = store_result.value();
       if (!store->breaker.AllowRequest()) {
-        co_return raftkv::Status::Timeout(
-            "RaftKV Store 熔断中: " + address);
+        if (last_attempt) {
+          co_return raftkv::Status::Timeout(
+              "RaftKV Store 熔断中: " + address);
+        }
+        StatusOr<CachedRegion> refreshed = co_await RefreshRoute(
+            route.region_id, routing_key);
+        if (!refreshed.ok()) {
+          co_return refreshed.status();
+        }
+        route = std::move(refreshed).value();
+        for (const KvWriteEntry& write : writes) {
+          if (!KeyInRegion(write.key, route)) {
+            co_return raftkv::Status::InvalidArgument(
+                "路由刷新后 BatchWrite Key 跨 Region");
+          }
+        }
+        leader_override.clear();
+        co_await AsyncSleep(loop_, backoff_ms);
+        backoff_ms = NextBackoff(backoff_ms);
+        continue;
       }
 
       StatusOr<KvResponse> response_result =
@@ -496,7 +526,9 @@ class KvBackendClient::Impl {
         }
 
         switch (status.code()) {
-          case raftkv::Code::kNotLeader: {
+          case raftkv::Code::kNotLeader:
+          case raftkv::Code::kTimeout:
+          case raftkv::Code::kIOError: {
             StatusOr<CachedRegion> refreshed = co_await RefreshRoute(
                 route.region_id, routing_key);
             if (!refreshed.ok()) {
@@ -512,9 +544,6 @@ class KvBackendClient::Impl {
             leader_override.clear();
             break;
           }
-          case raftkv::Code::kTimeout:
-          case raftkv::Code::kIOError:
-            break;
           case raftkv::Code::kOk:
           case raftkv::Code::kNotFound:
           case raftkv::Code::kCorruption:
@@ -626,8 +655,20 @@ class KvBackendClient::Impl {
       }
       StoreChannel* store = store_result.value();
       if (!store->breaker.AllowRequest()) {
-        co_return raftkv::Status::Timeout(
-            "RaftKV Store 熔断中: " + address);
+        if (last_attempt) {
+          co_return raftkv::Status::Timeout(
+              "RaftKV Store 熔断中: " + address);
+        }
+        StatusOr<CachedRegion> refreshed = co_await RefreshRoute(
+            route.region_id, routing);
+        if (!refreshed.ok()) {
+          co_return refreshed.status();
+        }
+        route = std::move(refreshed).value();
+        leader_override.clear();
+        co_await AsyncSleep(loop_, backoff_ms);
+        backoff_ms = NextBackoff(backoff_ms);
+        continue;
       }
 
       StatusOr<KvResponse> response_result =
@@ -645,7 +686,9 @@ class KvBackendClient::Impl {
         }
 
         switch (status.code()) {
-          case raftkv::Code::kNotLeader: {
+          case raftkv::Code::kNotLeader:
+          case raftkv::Code::kTimeout:
+          case raftkv::Code::kIOError: {
             StatusOr<CachedRegion> refreshed =
                 co_await RefreshRoute(route.region_id, routing);
             if (!refreshed.ok()) {
@@ -655,9 +698,6 @@ class KvBackendClient::Impl {
             leader_override.clear();
             break;
           }
-          case raftkv::Code::kTimeout:
-          case raftkv::Code::kIOError:
-            break;
           case raftkv::Code::kOk:
           case raftkv::Code::kNotFound:
           case raftkv::Code::kCorruption:
@@ -760,8 +800,20 @@ class KvBackendClient::Impl {
       }
       StoreChannel* store = store_result.value();
       if (!store->breaker.AllowRequest()) {
-        co_return raftkv::Status::Timeout(
-            "RaftKV Store 熔断中: " + address);
+        if (last_attempt) {
+          co_return raftkv::Status::Timeout(
+              "RaftKV Store 熔断中: " + address);
+        }
+        StatusOr<CachedRegion> refreshed = co_await RefreshRoute(
+            route.region_id, routing);
+        if (!refreshed.ok()) {
+          co_return refreshed.status();
+        }
+        route = std::move(refreshed).value();
+        leader_override.clear();
+        co_await AsyncSleep(loop_, backoff_ms);
+        backoff_ms = NextBackoff(backoff_ms);
+        continue;
       }
 
       std::string effective_end;
@@ -786,7 +838,9 @@ class KvBackendClient::Impl {
         }
 
         switch (status.code()) {
-          case raftkv::Code::kNotLeader: {
+          case raftkv::Code::kNotLeader:
+          case raftkv::Code::kTimeout:
+          case raftkv::Code::kIOError: {
             StatusOr<CachedRegion> refreshed = co_await RefreshRoute(
                 route.region_id, routing);
             if (!refreshed.ok()) {
@@ -796,9 +850,6 @@ class KvBackendClient::Impl {
             leader_override.clear();
             break;
           }
-          case raftkv::Code::kTimeout:
-          case raftkv::Code::kIOError:
-            break;
           case raftkv::Code::kOk:
           case raftkv::Code::kNotFound:
           case raftkv::Code::kCorruption:
