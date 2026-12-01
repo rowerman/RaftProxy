@@ -66,13 +66,13 @@
 - **必写函数**：`Encode(const RespValue& val, Buffer* out)`、`MakeSimpleOk()`、`MakeError(std::string_view msg)`。
 - **测试验收**：覆盖所有 RESP 类型（含 Null BulkString `$-1\r\n` 与嵌套数组）的编码输出比对。
 
-### [ ] F2.2 `RespParser` 增量状态机解析器
+### [x] F2.2 `RespParser` 增量状态机解析器
 
-- **目标**：利用 `std::span<const char>` 实现支持 TCP 粘包、半包与 Pipeline 的状态机解析器。
+- **目标**：利用 `Buffer` 可读区实现支持 TCP 粘包、半包与 Pipeline 的增量解析器。
 - **文件位置**：`include/raftproxy/protocol/resp_parser.h`、`src/protocol/resp_parser.cc`
-- **核心数据结构**：解析状态枚举（`kExpectType`、`kExpectLength`、`kExpectBulkData`、`kExpectCrlf`）、嵌套数组栈。
+- **核心数据结构**：`ParseResult`、`RespParserOptions` 与显式嵌套数组栈 `ArrayFrame`。
 - **必写函数**：
-  - `ParseResult TryParse(Buffer* in, RespValue* out)`（返回 `kOk / kIncomplete / kProtocolError`；仅 `kOk` 时消费 `Buffer`）；
+  - `ParseResult TryParse(Buffer* in, RespValue* out, const RespParserOptions&)`（返回 `kOk / kIncomplete / kProtocolError`；仅 `kOk` 时消费 `Buffer`）；
   - 限制最大嵌套深度与单条 BulkString 上限（防 OOM 攻击）。
 - **测试验收**：将 50 条 Pipeline 命令拼接后按“每次 1 字节”和“随机切分”喂入 `TryParse`，验证 100% 精准解出 50 条命令。
 

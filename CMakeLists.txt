@@ -296,6 +296,7 @@ set_tests_properties(when_all_test PROPERTIES TIMEOUT 15)
 
 add_library(raftproxy_protocol STATIC
   src/protocol/resp_value.cc
+  src/protocol/resp_parser.cc
 )
 target_include_directories(raftproxy_protocol PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -319,3 +320,18 @@ endif()
 
 add_test(NAME resp_value_test COMMAND resp_value_test)
 set_tests_properties(resp_value_test PROPERTIES TIMEOUT 15)
+
+add_executable(resp_parser_test tests/unit/resp_parser_test.cc)
+target_link_libraries(resp_parser_test PRIVATE
+  raftproxy_protocol
+  GTest::gtest_main
+)
+
+if(RAFTPROXY_TSAN_TEST_LAUNCHER)
+  set_property(TARGET resp_parser_test PROPERTY CROSSCOMPILING_EMULATOR
+    "${RAFTPROXY_TSAN_TEST_LAUNCHER}"
+  )
+endif()
+
+add_test(NAME resp_parser_test COMMAND resp_parser_test)
+set_tests_properties(resp_parser_test PROPERTIES TIMEOUT 15)
