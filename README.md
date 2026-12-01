@@ -1,0 +1,26 @@
+# RaftProxy
+
+RaftProxy 是面向 RaftKV 与 RaftPD 的 C++20 接入网关与事务协调器。当前完成 Phase 0 工程脚手架，业务模块按 `proxy_feature_record.md` 的 Feature 顺序推进。
+
+## 构建
+
+依赖同级的 `../KV-store` 与 `../RaftPD`，路径可通过 `RAFTKV_SOURCE_DIR`、`RAFTPD_SOURCE_DIR` 覆盖。
+
+```bash
+cmake -S . -B build -G Ninja
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+Sanitizer 构建：
+
+```bash
+cmake -S . -B build-asan -G Ninja -DENABLE_ASAN=ON
+cmake --build build-asan
+ctest --test-dir build-asan --output-on-failure
+
+cmake -S . -B build-tsan -G Ninja -DENABLE_TSAN=ON
+cmake --build build-tsan
+ctest --test-dir build-tsan --output-on-failure
+```
+

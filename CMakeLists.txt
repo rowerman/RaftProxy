@@ -1,0 +1,240 @@
+cmake_minimum_required(VERSION 3.20)
+
+if(NOT DEFINED VCPKG_INSTALLED_DIR)
+  if(DEFINED ENV{VCPKG_ROOT})
+    set(VCPKG_INSTALLED_DIR "$ENV{VCPKG_ROOT}/installed" CACHE PATH
+      "vcpkg 安装目录"
+    )
+  endif()
+endif()
+
+set(VCPKG_MANIFEST_INSTALL OFF CACHE BOOL
+  "依赖由共享开发环境提供"
+)
+
+project(RaftProxy VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(ENABLE_ASAN "启用 AddressSanitizer 与 UndefinedBehaviorSanitizer" OFF)
+option(ENABLE_TSAN "启用 ThreadSanitizer" OFF)
+
+if(ENABLE_ASAN AND ENABLE_TSAN)
+  message(FATAL_ERROR "ENABLE_ASAN 与 ENABLE_TSAN 不能同时启用")
+endif()
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Debug CACHE STRING "构建类型" FORCE)
+  set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS
+    Debug Release RelWithDebInfo MinSizeRel
+  )
+endif()
+
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_QUIET TRUE)
+check_cxx_source_compiles([=[
+  #include <concepts>
+  #include <coroutine>
+  #include <span>
+  #include <stop_token>
+
+  template <typename T>
+  concept SizedType = requires(T value) {
+    { value.size() } -> std::convertible_to<std::size_t>;
+  };
+
+  int main() {
+    std::stop_token token;
+    std::coroutine_handle<> handle;
+    static_cast<void>(token);
+    static_cast<void>(handle);
+    return 0;
+  }
+]=] RAFTPROXY_CXX20_RUNTIME_AVAILABLE)
+
+if(NOT RAFTPROXY_CXX20_RUNTIME_AVAILABLE)
+  message(FATAL_ERROR
+    "编译器缺少 C++20 <coroutine>、<concepts>、<span> 或 <stop_token> 支持"
+  )
+endif()
+
+find_package(Protobuf REQUIRED)
+find_package(GTest REQUIRED)
+find_package(Threads REQUIRED)
+
+set(RAFTKV_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../KV-store" CACHE PATH
+  "RaftKV 源码目录"
+)
+set(RAFTPD_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../RaftPD" CACHE PATH
+  "RaftPD 源码目录"
+)
+
+get_filename_component(RAFTKV_SOURCE_DIR "${RAFTKV_SOURCE_DIR}" ABSOLUTE)
+get_filename_component(RAFTPD_SOURCE_DIR "${RAFTPD_SOURCE_DIR}" ABSOLUTE)
+
+if(NOT EXISTS "${RAFTKV_SOURCE_DIR}/CMakeLists.txt")
+  message(FATAL_ERROR
+    "未找到 RaftKV 源码目录：RAFTKV_SOURCE_DIR=${RAFTKV_SOURCE_DIR}"
+  )
+endif()
+if(NOT EXISTS "${RAFTPD_SOURCE_DIR}/proto/pd.proto")
+  message(FATAL_ERROR
+    "未找到 RaftPD 协议文件：${RAFTPD_SOURCE_DIR}/proto/pd.proto"
+  )
+endif()
+
+include(ExternalProject)
+
+set(RAFTKV_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}/raftkv")
+set(RAFTKV_LIBRARIES
+  raftkv_common
+  raftkv_net
+  raftkv_proto
+  raftkv_rpc
+)
+set(RAFTKV_BUILD_BYPRODUCTS "")
+foreach(raftkv_library IN LISTS RAFTKV_LIBRARIES)
+  list(APPEND RAFTKV_BUILD_BYPRODUCTS
+    "${RAFTKV_BUILD_DIR}/lib${raftkv_library}.a"
+  )
+endforeach()
+
+set(RAFTKV_CMAKE_ARGS
+  "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
+  "-DENABLE_ASAN=${ENABLE_ASAN}"
+  "-DENABLE_TSAN=${ENABLE_TSAN}"
+  "-DVCPKG_MANIFEST_INSTALL=OFF"
+)
+if(CMAKE_TOOLCHAIN_FILE)
+  list(APPEND RAFTKV_CMAKE_ARGS
+    "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}"
+  )
+endif()
+if(VCPKG_INSTALLED_DIR)
+  list(APPEND RAFTKV_CMAKE_ARGS
+    "-DVCPKG_INSTALLED_DIR=${VCPKG_INSTALLED_DIR}"
+  )
+endif()
+
+ExternalProject_Add(raftkv_external
+  SOURCE_DIR "${RAFTKV_SOURCE_DIR}"
+  BINARY_DIR "${RAFTKV_BUILD_DIR}"
+  PREFIX "${CMAKE_CURRENT_BINARY_DIR}/raftkv-external-prefix"
+  CMAKE_ARGS ${RAFTKV_CMAKE_ARGS}
+  BUILD_COMMAND "${CMAKE_COMMAND}" --build <BINARY_DIR>
+    --parallel --target ${RAFTKV_LIBRARIES}
+  BUILD_BYPRODUCTS ${RAFTKV_BUILD_BYPRODUCTS}
+  INSTALL_COMMAND ""
+  UPDATE_COMMAND ""
+  EXCLUDE_FROM_ALL
+)
+
+foreach(raftkv_library IN LISTS RAFTKV_LIBRARIES)
+  add_library(${raftkv_library} STATIC IMPORTED GLOBAL)
+  set_target_properties(${raftkv_library} PROPERTIES
+    IMPORTED_LOCATION "${RAFTKV_BUILD_DIR}/lib${raftkv_library}.a"
+  )
+endforeach()
+
+target_include_directories(raftkv_common INTERFACE
+  "${RAFTKV_SOURCE_DIR}/include"
+)
+target_include_directories(raftkv_proto INTERFACE
+  "${RAFTKV_BUILD_DIR}"
+)
+target_compile_definitions(raftkv_proto INTERFACE
+  PROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT
+)
+target_link_libraries(raftkv_net INTERFACE raftkv_common)
+target_link_libraries(raftkv_proto INTERFACE
+  raftkv_common
+  protobuf::libprotobuf
+)
+target_link_libraries(raftkv_rpc INTERFACE
+  raftkv_net
+  raftkv_proto
+)
+
+protobuf_generate_cpp(RAFTPROXY_PD_SRCS RAFTPROXY_PD_HEADERS
+  "${RAFTPD_SOURCE_DIR}/proto/pd.proto"
+)
+
+add_library(raftproxy_pd_proto STATIC ${RAFTPROXY_PD_SRCS})
+target_include_directories(raftproxy_pd_proto PUBLIC
+  "${CMAKE_CURRENT_BINARY_DIR}"
+)
+target_compile_definitions(raftproxy_pd_proto PUBLIC
+  PROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT
+)
+target_link_libraries(raftproxy_pd_proto PUBLIC
+  protobuf::libprotobuf
+)
+
+add_library(raftproxy_options INTERFACE)
+target_compile_options(raftproxy_options INTERFACE
+  -Wall
+  -Wextra
+  -Wpedantic
+)
+
+if(ENABLE_ASAN)
+  target_compile_options(raftproxy_options INTERFACE
+    -fsanitize=address,undefined
+    -fno-omit-frame-pointer
+  )
+  target_link_options(raftproxy_options INTERFACE
+    -fsanitize=address,undefined
+  )
+endif()
+
+if(ENABLE_TSAN)
+  target_compile_options(raftproxy_options INTERFACE
+    -fsanitize=thread
+    -fno-omit-frame-pointer
+  )
+  target_link_options(raftproxy_options INTERFACE
+    -fsanitize=thread
+  )
+
+  find_program(RAFTPROXY_SETARCH_EXECUTABLE setarch REQUIRED)
+  set(RAFTPROXY_TSAN_TEST_LAUNCHER
+    "${RAFTPROXY_SETARCH_EXECUTABLE};${CMAKE_SYSTEM_PROCESSOR};-R"
+  )
+endif()
+
+add_library(raftproxy_dependencies INTERFACE)
+add_dependencies(raftproxy_dependencies raftkv_external)
+target_include_directories(raftproxy_dependencies INTERFACE
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  "${RAFTPD_SOURCE_DIR}/include"
+)
+target_link_libraries(raftproxy_dependencies INTERFACE
+  raftproxy_pd_proto
+  raftkv_common
+  raftkv_net
+  raftkv_proto
+  raftkv_rpc
+  protobuf::libprotobuf
+  Threads::Threads
+)
+
+enable_testing()
+
+add_executable(proxy_smoke_test tests/unit/proxy_smoke_test.cc)
+target_link_libraries(proxy_smoke_test PRIVATE
+  raftproxy_options
+  raftproxy_dependencies
+  GTest::gtest_main
+)
+
+if(RAFTPROXY_TSAN_TEST_LAUNCHER)
+  set_property(TARGET proxy_smoke_test PROPERTY CROSSCOMPILING_EMULATOR
+    "${RAFTPROXY_TSAN_TEST_LAUNCHER}"
+  )
+endif()
+
+add_test(NAME proxy_smoke_test COMMAND proxy_smoke_test)
+
