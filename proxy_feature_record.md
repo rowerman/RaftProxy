@@ -42,7 +42,7 @@
   - `AsyncSleep(EventLoop* loop, uint64_t delay_ms)`。
 - **测试验收**：在子线程 `EventLoop` 中启动 500 个并发睡眠协程，验证全部在各自线程精准唤醒。
 
-### [ ] F1.3 `WhenAll` 与 C++20 `Awaitable` Concept 组合器
+### [x] F1.3 `WhenAll` 与 C++20 `Awaitable` Concept 组合器
 
 - **目标**：支持同时并发发起多个子协程（如多节点 `MGET` 或 `Prewrite`）并等待全部完成。
 - **文件位置**：`include/raftproxy/coro/when_all.h`

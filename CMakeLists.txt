@@ -279,3 +279,17 @@ endif()
 add_test(NAME executor_test COMMAND executor_test)
 set_tests_properties(executor_test PROPERTIES TIMEOUT 15)
 
+add_executable(when_all_test tests/unit/when_all_test.cc)
+target_link_libraries(when_all_test PRIVATE
+  raftproxy_coro
+  GTest::gtest_main
+)
+
+if(RAFTPROXY_TSAN_TEST_LAUNCHER)
+  set_property(TARGET when_all_test PROPERTY CROSSCOMPILING_EMULATOR
+    "${RAFTPROXY_TSAN_TEST_LAUNCHER}"
+  )
+endif()
+
+add_test(NAME when_all_test COMMAND when_all_test)
+set_tests_properties(when_all_test PROPERTIES TIMEOUT 15)
