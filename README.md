@@ -24,3 +24,6 @@ cmake --build build-tsan
 ctest --test-dir build-tsan --output-on-failure
 ```
 
+TSan 的 PD 相关测试由 CTest 自动加载 `tests/tsan.supp`，仅忽略 Protobuf
+生成代码中的 TSan 哨兵读取。
+

@@ -400,3 +400,12 @@ endif()
 
 add_test(NAME region_cache_test COMMAND region_cache_test)
 set_tests_properties(region_cache_test PROPERTIES TIMEOUT 20)
+
+if(ENABLE_TSAN)
+  set(RAFTPROXY_TSAN_SUPPRESSIONS
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/tsan.supp"
+  )
+  set_tests_properties(pd_client_test region_cache_test PROPERTIES
+    ENVIRONMENT "TSAN_OPTIONS=suppressions=${RAFTPROXY_TSAN_SUPPRESSIONS}"
+  )
+endif()

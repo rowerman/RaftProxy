@@ -35,6 +35,18 @@ struct SwitchOutcome {
   bool exception = false;
 };
 
+struct SequentialRegionOutcome {
+  std::optional<StatusOr<RegionRoute>> first;
+  std::optional<StatusOr<RegionRoute>> second;
+  bool exception = false;
+};
+
+struct RepeatedRegionOutcome {
+  std::size_t completed = 0;
+  bool correct = true;
+  bool exception = false;
+};
+
 Task<void> RunRegionCall(
     raftkv::EventLoop* loop,
     PdClient* client,
@@ -42,6 +54,44 @@ Task<void> RunRegionCall(
     bool* completed) {
   result->emplace(co_await client->GetRegionByKey("key"));
   *completed = true;
+  loop->Quit();
+}
+
+Task<void> RunSequentialRegionCalls(
+    raftkv::EventLoop* loop,
+    PdClient* client,
+    SequentialRegionOutcome* outcome) {
+  try {
+    outcome->first.emplace(
+        co_await client->GetRegionByKey("key-a"));
+    outcome->second.emplace(
+        co_await client->GetRegionByKey("key-b"));
+  } catch (...) {
+    outcome->exception = true;
+  }
+  loop->Quit();
+}
+
+Task<void> RunRepeatedRegionCalls(
+    raftkv::EventLoop* loop,
+    PdClient* client,
+    std::size_t count,
+    RepeatedRegionOutcome* outcome) {
+  try {
+    for (std::size_t index = 0; index < count; ++index) {
+      StatusOr<RegionRoute> result = co_await client->GetRegionByKey(
+          "key-" + std::to_string(index));
+      if (!result.ok() || result.value().region_id != 61 ||
+          result.value().leader_store_id != 11 ||
+          result.value().leader_address != "127.0.0.1:9003") {
+        outcome->correct = false;
+        break;
+      }
+      ++outcome->completed;
+    }
+  } catch (...) {
+    outcome->exception = true;
+  }
   loop->Quit();
 }
 
@@ -194,6 +244,100 @@ TEST(PdClientTest, ReturnsNotLeaderWithoutHint) {
   ASSERT_TRUE(result.has_value());
   EXPECT_FALSE(result->ok());
   EXPECT_EQ(result->status().code(), raftkv::Code::kNotLeader);
+
+  server.Stop();
+}
+
+TEST(PdClientTest, HandlesConsecutiveSuccessfulRegionCalls) {
+  raftkv::EventLoop loop;
+  raftkv::RpcServer server(&loop, "pd-sequential", 0);
+  auto response =
+      std::make_shared<raftpd::proto::GetRegionResponse>();
+  raftpd::proto::Region* region = response->mutable_region();
+  region->set_id(51);
+  region->set_start_key("");
+  region->set_end_key("z");
+  region->mutable_epoch()->set_conf_ver(1);
+  region->mutable_epoch()->set_version(2);
+  response->mutable_leader()->set_id(8);
+  response->mutable_leader()->set_store_id(10);
+  response->mutable_leader_store()->set_id(10);
+  response->mutable_leader_store()->set_address("127.0.0.1:9002");
+  ASSERT_TRUE(server.RegisterMethod(
+      raftpd::kPdGetRegionRpcMethod,
+      [response](const raftkv::RpcFrame&,
+                 raftkv::RpcReplyCallback done) {
+        done(raftkv::Status::OK(), response.get());
+      }).ok());
+  ASSERT_TRUE(server.Start().ok());
+
+  PdClient client(&loop, MakeOptions(Endpoint(server.Port())));
+  SequentialRegionOutcome outcome;
+  bool timed_out = false;
+  Task<void> driver =
+      RunSequentialRegionCalls(&loop, &client, &outcome);
+  loop.QueueInLoop([&] { driver.Resume(); });
+  loop.RunAfter(3000, [&] {
+    timed_out = true;
+    loop.Quit();
+  });
+  loop.Loop();
+
+  ASSERT_FALSE(timed_out);
+  ASSERT_FALSE(outcome.exception);
+  ASSERT_TRUE(outcome.first.has_value());
+  ASSERT_TRUE(outcome.second.has_value());
+  ASSERT_TRUE(outcome.first->ok());
+  ASSERT_TRUE(outcome.second->ok());
+  EXPECT_EQ(outcome.first->value().region_id, 51U);
+  EXPECT_EQ(outcome.second->value().region_id, 51U);
+
+  server.Stop();
+}
+
+TEST(PdClientTest, HandlesRepeatedSuccessfulRegionCalls) {
+  constexpr std::size_t kCallCount = 1000;
+  raftkv::EventLoop loop;
+  raftkv::RpcServer server(&loop, "pd-repeated", 0);
+  auto response =
+      std::make_shared<raftpd::proto::GetRegionResponse>();
+  raftpd::proto::Region* region = response->mutable_region();
+  region->set_id(61);
+  region->set_start_key("");
+  region->set_end_key("z");
+  region->mutable_epoch()->set_conf_ver(1);
+  region->mutable_epoch()->set_version(2);
+  response->mutable_leader()->set_id(9);
+  response->mutable_leader()->set_store_id(11);
+  response->mutable_leader_store()->set_id(11);
+  response->mutable_leader_store()->set_address("127.0.0.1:9003");
+  std::size_t request_count = 0;
+  ASSERT_TRUE(server.RegisterMethod(
+      raftpd::kPdGetRegionRpcMethod,
+      [response, &request_count](const raftkv::RpcFrame&,
+                                 raftkv::RpcReplyCallback done) {
+        ++request_count;
+        done(raftkv::Status::OK(), response.get());
+      }).ok());
+  ASSERT_TRUE(server.Start().ok());
+
+  PdClient client(&loop, MakeOptions(Endpoint(server.Port())));
+  RepeatedRegionOutcome outcome;
+  bool timed_out = false;
+  Task<void> driver =
+      RunRepeatedRegionCalls(&loop, &client, kCallCount, &outcome);
+  loop.QueueInLoop([&] { driver.Resume(); });
+  loop.RunAfter(10000, [&] {
+    timed_out = true;
+    loop.Quit();
+  });
+  loop.Loop();
+
+  ASSERT_FALSE(timed_out);
+  ASSERT_FALSE(outcome.exception);
+  EXPECT_TRUE(outcome.correct);
+  EXPECT_EQ(outcome.completed, kCallCount);
+  EXPECT_EQ(request_count, kCallCount);
 
   server.Stop();
 }

@@ -1,0 +1,2 @@
+# 嵌套 Region 读取会触碰 Protobuf 的 TSan 哨兵成员。
+race:google::protobuf::internal::TSanRead<raftpd::proto::
