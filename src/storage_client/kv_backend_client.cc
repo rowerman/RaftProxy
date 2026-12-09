@@ -4,6 +4,8 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <coroutine>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -140,6 +142,67 @@ bool KeyInRegion(
           key < route.end_key);
 }
 
+// RaftKV 会话要求序号递增，同一 client_id 的写 RPC 必须串行发送。
+class WriteGate {
+ public:
+  explicit WriteGate(raftkv::EventLoop* loop) : loop_(loop) {}
+
+  class Awaiter {
+   public:
+    explicit Awaiter(WriteGate& gate) : gate_(gate) {}
+
+    bool await_ready() const noexcept {
+      if (gate_.locked_) {
+        return false;
+      }
+      gate_.locked_ = true;
+      return true;
+    }
+
+    void await_suspend(std::coroutine_handle<> waiter) noexcept {
+      gate_.waiters_.push_back(waiter);
+    }
+
+    void await_resume() const noexcept {}
+
+   private:
+    WriteGate& gate_;
+  };
+
+  Awaiter Acquire() noexcept { return Awaiter(*this); }
+
+  void Release() noexcept {
+    if (waiters_.empty()) {
+      locked_ = false;
+      return;
+    }
+    std::coroutine_handle<> next = waiters_.front();
+    waiters_.pop_front();
+    loop_->RunInLoop([next] { next.resume(); });
+  }
+
+ private:
+  raftkv::EventLoop* loop_;
+  bool locked_{false};
+  std::deque<std::coroutine_handle<>> waiters_;
+};
+
+class WriteGateGuard {
+ public:
+  explicit WriteGateGuard(WriteGate* gate) : gate_(gate) {}
+  ~WriteGateGuard() {
+    if (gate_ != nullptr) {
+      gate_->Release();
+    }
+  }
+
+  WriteGateGuard(const WriteGateGuard&) = delete;
+  WriteGateGuard& operator=(const WriteGateGuard&) = delete;
+
+ private:
+  WriteGate* gate_;
+};
+
 void ValidateOptions(const KvBackendClientOptions& options) {
   if (options.rpc_timeout_ms == 0) {
     throw std::invalid_argument("KvBackendClient 的 RPC 超时不能为 0");
@@ -251,7 +314,8 @@ class KvBackendClient::Impl {
         region_cache_(region_cache),
         options_(std::move(options)),
         client_id_(MakeClientId()),
-        next_sequence_(1) {
+        next_sequence_(1),
+        write_gate_(loop) {
     if (loop_ == nullptr) {
       throw std::invalid_argument("KvBackendClient 的 EventLoop 不能为空");
     }
@@ -288,7 +352,6 @@ class KvBackendClient::Impl {
                      : std::string();
     call.linearizable = linearizable;
     call.client_id = client_id_;
-    call.sequence = NextSequence();
 
     const std::string routing(routing_key);
     StatusOr<CachedRegion> located =
@@ -297,6 +360,12 @@ class KvBackendClient::Impl {
       co_return located.status();
     }
     CachedRegion route = std::move(located).value();
+    const bool is_write = operation != KvOperation::kGet;
+    if (is_write) {
+      co_await write_gate_.Acquire();
+    }
+    WriteGateGuard write_guard(is_write ? &write_gate_ : nullptr);
+    call.sequence = NextSequence();
 
     std::string leader_override;
     uint64_t backoff_ms = options_.initial_backoff_ms;
@@ -467,6 +536,8 @@ class KvBackendClient::Impl {
       }
     }
 
+    co_await write_gate_.Acquire();
+    WriteGateGuard write_guard(&write_gate_);
     const uint64_t client_id = client_id_;
     const uint64_t sequence = NextSequence();
     std::string leader_override;
@@ -632,6 +703,8 @@ class KvBackendClient::Impl {
       co_return located.status();
     }
     CachedRegion route = std::move(located).value();
+    co_await write_gate_.Acquire();
+    WriteGateGuard write_guard(&write_gate_);
     const uint64_t client_id = client_id_;
     const uint64_t sequence = NextSequence();
     std::string leader_override;
@@ -1176,6 +1249,7 @@ class KvBackendClient::Impl {
   KvBackendClientOptions options_;
   uint64_t client_id_;
   std::atomic<uint64_t> next_sequence_;
+  WriteGate write_gate_;
   std::unordered_map<std::string, std::unique_ptr<StoreChannel>>
       stores_;
 };

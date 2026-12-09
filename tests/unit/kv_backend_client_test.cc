@@ -35,6 +35,7 @@ struct MockPdState {
 };
 
 struct MockKvState {
+  raftkv::EventLoop* loop = nullptr;
   raftkv::proto::StatusCode get_status =
       raftkv::proto::STATUS_CODE_OK;
   raftkv::proto::StatusCode put_status =
@@ -61,8 +62,12 @@ struct MockKvState {
   std::string delete_key;
   uint64_t batch_client_id = 0;
   uint64_t batch_sequence = 0;
+  std::vector<uint64_t> batch_sequences;
   std::vector<raftkv::proto::KvWrite> batch_writes;
   std::vector<raftkv::proto::KvWriteCondition> batch_conditions;
+  bool delay_first_batch = false;
+  bool first_batch_pending = false;
+  bool batch_overlap = false;
   bool deleted = false;
   bool update_pd_on_get = false;
   std::shared_ptr<MockPdState> pd_state;
@@ -250,8 +255,11 @@ raftkv::Status RegisterKvHandlers(
         }
 
         ++state->batch_count;
+        state->batch_overlap =
+            state->batch_overlap || state->first_batch_pending;
         state->batch_client_id = request.client_id();
         state->batch_sequence = request.seq_num();
+        state->batch_sequences.push_back(request.seq_num());
         state->batch_writes.assign(
             request.writes().begin(), request.writes().end());
         state->batch_conditions.assign(
@@ -263,6 +271,17 @@ raftkv::Status RegisterKvHandlers(
         if (state->batch_status != raftkv::proto::STATUS_CODE_OK) {
           response.set_message("mock batch write failure");
           response.set_leader_hint(state->batch_leader_hint);
+        }
+        if (state->delay_first_batch && state->batch_count == 1) {
+          state->first_batch_pending = true;
+          state->loop->RunAfter(
+              50,
+              [state, done = std::move(done),
+               response = std::move(response)]() mutable {
+                state->first_batch_pending = false;
+                done(raftkv::Status::OK(), &response);
+              });
+          return;
         }
         done(raftkv::Status::OK(), &response);
       });
@@ -367,6 +386,29 @@ struct ConcurrentSummary {
   std::vector<StatusOr<KvResponse>> results;
   bool exception = false;
 };
+
+Task<void> RunConcurrentConditionalWrites(
+    raftkv::EventLoop* loop,
+    KvBackendClient* client,
+    ConcurrentSummary* summary) {
+  try {
+    std::vector<Task<StatusOr<KvResponse>>> calls;
+    for (std::size_t index = 0; index < 2; ++index) {
+      const std::string key =
+          "conditional:" + std::to_string(index);
+      std::vector<KvWriteEntry> writes{
+          {KvOperation::kPut, key, "value-" + std::to_string(index)}};
+      std::vector<KvCondition> conditions{
+          {KvConditionType::kKeyNotExists, key, {}, {}}};
+      calls.push_back(client->ExecuteCheckAndBatchWrite(
+          key, std::move(writes), std::move(conditions)));
+    }
+    summary->results = co_await WhenAll(std::move(calls));
+  } catch (...) {
+    summary->exception = true;
+  }
+  loop->Quit();
+}
 
 Task<void> RunConcurrentGets(
     raftkv::EventLoop* loop,
@@ -994,6 +1036,48 @@ TEST(KvBackendClientTest, ReusesPoolForConcurrentCalls) {
     EXPECT_EQ(result.value().value, "pooled");
   }
   EXPECT_EQ(kv_state->get_count, kConcurrentCalls);
+
+  pd_server.Stop();
+  kv_server.Stop();
+}
+
+TEST(KvBackendClientTest, SerializesConditionalWritesBySequence) {
+  raftkv::EventLoop loop;
+  raftkv::RpcServer kv_server(
+      &loop, "kv-backend-write-order", 0);
+  raftkv::RpcServer pd_server(
+      &loop, "kv-backend-write-order-pd", 0);
+  auto kv_state = std::make_shared<MockKvState>();
+  auto pd_state = std::make_shared<MockPdState>();
+
+  kv_state->loop = &loop;
+  kv_state->delay_first_batch = true;
+  ASSERT_TRUE(RegisterKvHandlers(&kv_server, kv_state).ok());
+  ASSERT_TRUE(kv_server.Start().ok());
+  pd_state->kv_address = Endpoint(kv_server.Port());
+  ASSERT_TRUE(RegisterPdHandler(&pd_server, pd_state).ok());
+  ASSERT_TRUE(pd_server.Start().ok());
+
+  PdClient pd_client(
+      &loop, MakePdOptions(Endpoint(pd_server.Port())));
+  RegionCache cache(&loop, &pd_client);
+  KvBackendClient client(&loop, &cache, MakeBackendOptions());
+  ConcurrentSummary summary;
+  bool timed_out = false;
+  StartDriver(
+      &loop, RunConcurrentConditionalWrites(&loop, &client, &summary),
+      &timed_out, 10000);
+
+  ASSERT_FALSE(timed_out);
+  ASSERT_FALSE(summary.exception);
+  ASSERT_EQ(summary.results.size(), 2U);
+  EXPECT_TRUE(summary.results[0].ok());
+  EXPECT_TRUE(summary.results[1].ok());
+  EXPECT_EQ(kv_state->batch_count, 2U);
+  EXPECT_FALSE(kv_state->batch_overlap);
+  ASSERT_EQ(kv_state->batch_sequences.size(), 2U);
+  EXPECT_LT(kv_state->batch_sequences[0],
+            kv_state->batch_sequences[1]);
 
   pd_server.Stop();
   kv_server.Stop();
