@@ -410,7 +410,6 @@ class KvBackendClient::Impl {
           }
           break;
 
-        case KvResponseStatus::kNotFound:
         case KvResponseStatus::kInvalidArgument:
         case KvResponseStatus::kInternal:
           store->breaker.RecordSuccess();
