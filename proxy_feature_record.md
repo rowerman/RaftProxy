@@ -118,6 +118,9 @@
 - **必写函数**：
   - `Task<StatusOr<KvResponse>> ExecuteOnKey(std::string_view key, ...)`（遇到 `ERR_NOT_LEADER` 时自动更新 `leader_hint` 或刷新 `RegionCache` 重试）。
 - **测试验收**：模拟后端某 Store 连续超时触发熔断快速失败，恢复后经 `HalfOpen` 探测重新闭合。
+- **实现状态**：同一 `client_id` 的 Put、Delete、BatchWrite 和条件批量写
+  通过异步写门按序号串行发送，读请求保持并发；并发条件写回归测试验证写 RPC
+  不重叠且序号递增，避免 RaftKV 会话表丢弃乱序写入。
 
 ---
 
